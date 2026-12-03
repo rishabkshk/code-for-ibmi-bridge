@@ -2,7 +2,7 @@
   "name": "codefori-cli",
   "displayName": "Code for IBM i CLI",
   "description": "Programmatic bridge enabling external automation, shell scripts, and AI agents to invoke Code for IBM i actions, manage IFS deployments, and trigger builds.",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "icon": "icon.png",
   "publisher": "rishabkshk",
   "license": "MIT",
@@ -42,15 +42,23 @@
     "commands": [
       {
         "command": "codeForIBMiBridge.start",
-        "title": "Code for IBM i Bridge: Start Server"
+        "title": "Code for IBM i Bridge: Start Server",
+        "icon": "$(play)"
       },
       {
         "command": "codeForIBMiBridge.stop",
-        "title": "Code for IBM i Bridge: Stop Server"
+        "title": "Code for IBM i Bridge: Stop Server",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "codeForIBMiBridge.restart",
+        "title": "Code for IBM i Bridge: Restart Server",
+        "icon": "$(debug-restart)"
       },
       {
         "command": "codeForIBMiBridge.resetToken",
-        "title": "Code for IBM i Bridge: Reset Auth Token"
+        "title": "Code for IBM i Bridge: Reset Auth Token",
+        "icon": "$(key)"
       },
       {
         "command": "codeForIBMiBridge.showStatus",
@@ -58,15 +66,18 @@
       },
       {
         "command": "codeForIBMiBridge.configureSecurity",
-        "title": "Code for IBM i Bridge: Configure Security Policy"
+        "title": "Code for IBM i Bridge: Configure Security Policy",
+        "icon": "$(edit)"
       },
       {
         "command": "codeForIBMiBridge.configureCliMode",
-        "title": "Code for IBM i Bridge: Configure CLI Mode"
+        "title": "Code for IBM i Bridge: Configure CLI Mode",
+        "icon": "$(settings-gear)"
       },
       {
         "command": "codeForIBMiBridge.copyCurlCommand",
-        "title": "Code for IBM i Bridge: Copy CLI Command"
+        "title": "Code for IBM i Bridge: Copy CLI Command",
+        "icon": "$(copy)"
       },
       {
         "command": "codeForIBMiBridge.installNpmCli",
@@ -82,6 +93,11 @@
         "command": "codeForIBMiBridge.showOutput",
         "title": "Code for IBM i Bridge: Show Output Log",
         "icon": "$(output)"
+      },
+      {
+        "command": "codeForIBMiBridge.refreshSidebar",
+        "title": "Code for IBM i Bridge: Refresh",
+        "icon": "$(refresh)"
       },
       {
         "command": "codeForIBMiBridge.generateAgentDoc",
@@ -102,7 +118,7 @@
       "code-for-ibmi-bridge": [
         {
           "id": "codeForIBMiBridge.sidebar",
-          "name": "Bridge & CLI Overview"
+          "name": "Bridge"
         }
       ]
     },
@@ -111,208 +127,284 @@
         {
           "command": "codeForIBMiBridge.openSettings",
           "when": "view == codeForIBMiBridge.sidebar",
-          "group": "navigation"
+          "group": "navigation@1"
         },
         {
           "command": "codeForIBMiBridge.showOutput",
           "when": "view == codeForIBMiBridge.sidebar",
-          "group": "navigation"
+          "group": "navigation@2"
         },
         {
-          "command": "codeForIBMiBridge.showStatus",
+          "command": "codeForIBMiBridge.refreshSidebar",
           "when": "view == codeForIBMiBridge.sidebar",
-          "group": "navigation"
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "codeForIBMiBridge.restart",
+          "when": "view == codeForIBMiBridge.sidebar && viewItem == server-running",
+          "group": "inline@1"
+        },
+        {
+          "command": "codeForIBMiBridge.stop",
+          "when": "view == codeForIBMiBridge.sidebar && viewItem == server-running",
+          "group": "inline@2"
+        },
+        {
+          "command": "codeForIBMiBridge.resetToken",
+          "when": "view == codeForIBMiBridge.sidebar && viewItem == server-running",
+          "group": "inline@3"
+        },
+        {
+          "command": "codeForIBMiBridge.start",
+          "when": "view == codeForIBMiBridge.sidebar && viewItem == server-stopped",
+          "group": "inline@1"
+        },
+        {
+          "command": "codeForIBMiBridge.copyCurlCommand",
+          "when": "view == codeForIBMiBridge.sidebar && viewItem == cli-status",
+          "group": "inline@1"
+        },
+        {
+          "command": "codeForIBMiBridge.configureCliMode",
+          "when": "view == codeForIBMiBridge.sidebar && viewItem == cli-status",
+          "group": "inline@2"
+        },
+        {
+          "command": "codeForIBMiBridge.configureSecurity",
+          "when": "view == codeForIBMiBridge.sidebar && viewItem == security-group",
+          "group": "inline@1"
         }
       ]
     },
-    "configuration": {
-      "title": "Code for IBM i Bridge",
-      "properties": {
-        "code-for-ibmi-bridge.port": {
-          "type": "number",
-          "default": 0,
-          "description": "Port for the HTTP Bridge server (0 for ephemeral dynamic port allocation)."
-        },
-        "code-for-ibmi-bridge.autoStart": {
-          "type": "boolean",
-          "default": true,
-          "description": "Automatically start the Bridge HTTP server upon extension activation."
-        },
-        "code-for-ibmi-bridge.logCommands": {
-          "type": "boolean",
-          "default": true,
-          "description": "Log executed bridge commands, queries, and returned results to the 'Code for IBM i Bridge' Output channel."
-        },
-        "code-for-ibmi-bridge.cliMode": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "npm",
-            "curl"
-          ],
-          "enumDescriptions": [
-            "Auto-detect: Prefer npm package (@rishabkshk/codefori-cli) if installed, otherwise use Git Bash / POSIX curl script (Default).",
-            "npm: Use Node.js / npm CLI package (@rishabkshk/codefori-cli).",
-            "curl: Use zero-dependency Git Bash / POSIX curl script (codefori.sh)."
-          ],
-          "default": "auto",
-          "markdownDescription": "CLI interaction mode for Code for IBM i Bridge: `'auto'` prefers npm package if installed, otherwise uses Git Bash / POSIX curl script; `'npm'` forces the Node.js/npm package; `'curl'` forces the zero-dependency Git Bash / POSIX curl script."
-        },
-        "code-for-ibmi-bridge.promptOnMissingNpm": {
-          "type": "boolean",
-          "default": false,
-          "description": "Prompt the user regarding npm package installation when Node.js is detected on the system."
-        },
-        "code-for-ibmi-bridge.security.policy": {
-          "type": "string",
-          "enum": [
-            "prompt",
-            "block",
-            "modal",
-            "allow"
-          ],
-          "enumDescriptions": [
-            "Require AI agent or client to request user confirmation in chat before execution (Default).",
-            "Strictly block all destructive commands automatically.",
-            "Display an interactive modal confirmation dialog in VS Code for user approval.",
-            "Permit execution of destructive commands without guardrail restrictions."
-          ],
-          "default": "prompt",
-          "markdownDescription": "Security policy for destructive commands: `'prompt'` asks agent to confirm in chat and pass `--confirm` flag (default), `'modal'` shows VS Code popup dialog, `'block'` automatically rejects, `'allow'` permits execution."
-        },
-        "code-for-ibmi-bridge.security.qshPolicy": {
-          "type": "string",
-          "enum": [
-            "block",
-            "prompt",
-            "modal",
-            "allow"
-          ],
-          "enumDescriptions": [
-            "Strictly block all QSH shell commands and actions in QSH environment (Default).",
-            "Require AI agent or client to request user confirmation in chat before execution.",
-            "Display an interactive modal confirmation dialog in VS Code for user approval.",
-            "Permit execution of QSH commands and actions without restrictions."
-          ],
-          "default": "block",
-          "markdownDescription": "Security policy governing QSH commands and environments. `'block'` strictly disables QSH (default), `'prompt'` requires confirmation (`--confirm`), `'modal'` shows VS Code popup dialog, `'allow'` permits execution."
-        },
-        "code-for-ibmi-bridge.security.clPolicy": {
-          "type": "string",
-          "enum": [
-            "prompt",
-            "block",
-            "modal",
-            "allow"
-          ],
-          "enumDescriptions": [
-            "Require explicit confirmation (--confirm flag) for direct CL commands (Default).",
-            "Strictly block direct CL commands automatically.",
-            "Display an interactive modal confirmation dialog in VS Code for user approval.",
-            "Permit direct CL commands to execute without confirmation."
-          ],
-          "default": "prompt",
-          "markdownDescription": "Security policy governing direct IBM i CL commands (`/run-cl`). `'prompt'` requires confirmation (`--confirm`) (default), `'block'` rejects direct CL commands, `'modal'` shows VS Code popup dialog, `'allow'` permits execution without confirmation. Predefined workspace actions are exempted."
-        },
-        "code-for-ibmi-bridge.security.pasePolicy": {
-          "type": "string",
-          "enum": [
-            "block",
-            "prompt",
-            "modal",
-            "allow"
-          ],
-          "enumDescriptions": [
-            "Strictly block all direct PASE shell execution automatically (Default).",
-            "Require explicit confirmation (--confirm flag) for direct PASE shell execution.",
-            "Display an interactive modal confirmation dialog in VS Code for PASE shell execution.",
-            "Permit PASE shell execution without restrictions (subject to destructive command checks)."
-          ],
-          "default": "block",
-          "markdownDescription": "Security policy governing IBM i PASE shell commands and environments. `'block'` strictly disables direct PASE shell execution (default), `'prompt'` requires confirmation (`--confirm`), `'modal'` shows VS Code popup dialog, `'allow'` permits execution."
-        },
-        "code-for-ibmi-bridge.security.deployPolicy": {
-          "type": "string",
-          "enum": [
-            "prompt",
-            "modal",
-            "block",
-            "allow"
-          ],
-          "enumDescriptions": [
-            "Prioritize explicit file selection (select method) or require user confirmation with change list for blanket deploys (Default).",
-            "Display an interactive modal confirmation dialog in VS Code showing the list of changed files.",
-            "Strictly block blanket deployments; only targeted file deployments via select method are permitted.",
-            "Permit deployments without confirmation prompts."
-          ],
-          "default": "prompt",
-          "markdownDescription": "Security policy governing workspace deployments to IBM i IFS. `'prompt'` requires file selection or user confirmation with the change list (default), `'modal'` shows VS Code dialog, `'block'` prohibits unselected deploys, `'allow'` permits deployment."
-        },
-        "code-for-ibmi-bridge.security.sqlPolicy": {
-          "type": "string",
-          "enum": [
-            "select-only",
-            "prompt",
-            "modal",
-            "block",
-            "allow"
-          ],
-          "enumDescriptions": [
-            "Only read-only queries (SELECT, VALUES) are permitted without prompts. Modifying or DDL statements are strictly blocked (Default).",
-            "Read-only queries run freely. Modifying or destructive statements require explicit confirmation (--confirm).",
-            "Read-only queries run freely. Modifying or destructive statements prompt for user approval via interactive VS Code dialog.",
-            "Strictly block all SQL execution completely.",
-            "Permit all SQL statements without confirmation prompts."
-          ],
-          "default": "select-only",
-          "markdownDescription": "Security policy governing SQL statement execution via `/run-sql`. `'select-only'` (default) permits safe queries (e.g., system catalogs, SELECT) with zero friction while strictly blocking data and schema changes."
-        },
-        "code-for-ibmi-bridge.security.promptTimeoutSeconds": {
-          "type": "number",
-          "default": 60,
-          "description": "Timeout in seconds to wait for user confirmation before timing out and rejecting the command."
-        },
-        "code-for-ibmi-bridge.security.customBlockedCommands": {
-          "type": "array",
-          "items": {
-            "type": "string"
+    "configuration": [
+      {
+        "title": "General & Server",
+        "order": 1,
+        "properties": {
+          "code-for-ibmi-bridge.autoStart": {
+            "type": "boolean",
+            "default": true,
+            "order": 1,
+            "description": "Automatically start the Bridge HTTP server upon extension activation."
           },
-          "default": [],
-          "description": "List of command names, prefixes, or regular expressions that are unconditionally blocked."
-        },
-        "code-for-ibmi-bridge.security.customPromptCommands": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "code-for-ibmi-bridge.port": {
+            "type": "number",
+            "default": 0,
+            "order": 2,
+            "description": "Port for the HTTP Bridge server (0 for ephemeral dynamic port allocation)."
           },
-          "default": [],
-          "description": "List of additional command names, prefixes, or regular expressions that require interactive user confirmation."
-        },
-        "code-for-ibmi-bridge.security.allowedCommands": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "code-for-ibmi-bridge.logCommands": {
+            "type": "boolean",
+            "default": true,
+            "order": 3,
+            "description": "Log executed bridge commands, queries, and returned results to the 'Code for IBM i Bridge' Output channel."
+          }
+        }
+      },
+      {
+        "title": "CLI & AI Agents",
+        "order": 2,
+        "properties": {
+          "code-for-ibmi-bridge.cliMode": {
+            "type": "string",
+            "order": 1,
+            "enum": [
+              "auto",
+              "npm",
+              "curl"
+            ],
+            "enumDescriptions": [
+              "Auto-detect: Prefer npm package (@rishabkshk/codefori-cli) if installed, otherwise use Git Bash / POSIX curl script (Default).",
+              "npm: Use Node.js / npm CLI package (@rishabkshk/codefori-cli).",
+              "curl: Use zero-dependency Git Bash / POSIX curl script (codefori.sh)."
+            ],
+            "default": "auto",
+            "markdownDescription": "CLI interaction mode for Code for IBM i Bridge: `'auto'` prefers npm package if installed, otherwise uses Git Bash / POSIX curl script; `'npm'` forces the Node.js/npm package; `'curl'` forces the zero-dependency Git Bash / POSIX curl script."
           },
-          "default": [],
-          "description": "Whitelist of command patterns or prefixes exempt from destructive checks."
-        },
-        "code-for-ibmi-bridge.security.enableActionInspection": {
-          "type": "boolean",
-          "default": true,
-          "description": "Inspect commands defined in actions (/run-action) for destructive patterns before running."
-        },
-        "code-for-ibmi-bridge.security.requireCliClient": {
-          "type": "boolean",
-          "default": true,
-          "description": "Block direct raw curl/HTTP access to the bridge server and require requests to originate from the official Code for IBM i CLI (codefori / codefori.sh)."
-        },
-        "code-for-ibmi-bridge.generateAgentDoc": {
-          "type": "boolean",
-          "default": true,
-          "description": "Prompt to create an AGENTS.md guide for AI coding agents on Bridge startup when a .vscode/actions.json configuration is present in the workspace. If an AGENTS.md with existing guidelines is found, it is updated silently. Set to false to disable the prompt entirely."
+          "code-for-ibmi-bridge.promptOnMissingNpm": {
+            "type": "boolean",
+            "default": false,
+            "order": 2,
+            "description": "Prompt the user regarding npm package installation when Node.js is detected on the system."
+          },
+          "code-for-ibmi-bridge.generateAgentDoc": {
+            "type": "boolean",
+            "default": true,
+            "order": 3,
+            "description": "Prompt to create an AGENTS.md guide for AI coding agents on Bridge startup when a .vscode/actions.json configuration is present in the workspace. If an AGENTS.md with existing guidelines is found, it is updated silently. Set to false to disable the prompt entirely."
+          }
+        }
+      },
+      {
+        "title": "Security Policies",
+        "order": 3,
+        "properties": {
+          "code-for-ibmi-bridge.security.requireCliClient": {
+            "type": "boolean",
+            "default": true,
+            "order": 1,
+            "description": "Block direct raw curl/HTTP access to the bridge server and require requests to originate from the official Code for IBM i CLI (codefori / codefori.sh)."
+          },
+          "code-for-ibmi-bridge.security.enableActionInspection": {
+            "type": "boolean",
+            "default": true,
+            "order": 2,
+            "description": "Inspect commands defined in actions (/run-action) for destructive patterns before running."
+          },
+          "code-for-ibmi-bridge.security.promptTimeoutSeconds": {
+            "type": "number",
+            "default": 60,
+            "order": 3,
+            "description": "Timeout in seconds to wait for user confirmation before timing out and rejecting the command."
+          },
+          "code-for-ibmi-bridge.security.policy": {
+            "type": "string",
+            "order": 4,
+            "enum": [
+              "prompt",
+              "block",
+              "modal",
+              "allow"
+            ],
+            "enumDescriptions": [
+              "Require AI agent or client to request user confirmation in chat before execution (Default).",
+              "Strictly block all destructive commands automatically.",
+              "Display an interactive modal confirmation dialog in VS Code for user approval.",
+              "Permit execution of destructive commands without guardrail restrictions."
+            ],
+            "default": "prompt",
+            "markdownDescription": "Security policy for destructive commands: `'prompt'` asks agent to confirm in chat and pass `--confirm` flag (default), `'modal'` shows VS Code popup dialog, `'block'` automatically rejects, `'allow'` permits execution."
+          },
+          "code-for-ibmi-bridge.security.sqlPolicy": {
+            "type": "string",
+            "order": 5,
+            "enum": [
+              "select-only",
+              "prompt",
+              "modal",
+              "block",
+              "allow"
+            ],
+            "enumDescriptions": [
+              "Only read-only queries (SELECT, VALUES) are permitted without prompts. Modifying or DDL statements are strictly blocked (Default).",
+              "Read-only queries run freely. Modifying or destructive statements require explicit confirmation (--confirm).",
+              "Read-only queries run freely. Modifying or destructive statements prompt for user approval via interactive VS Code dialog.",
+              "Strictly block all SQL execution completely.",
+              "Permit all SQL statements without confirmation prompts."
+            ],
+            "default": "select-only",
+            "markdownDescription": "Security policy governing SQL statement execution via `/run-sql`. `'select-only'` (default) permits safe queries (e.g., system catalogs, SELECT) with zero friction while strictly blocking data and schema changes."
+          },
+          "code-for-ibmi-bridge.security.clPolicy": {
+            "type": "string",
+            "order": 6,
+            "enum": [
+              "prompt",
+              "block",
+              "modal",
+              "allow"
+            ],
+            "enumDescriptions": [
+              "Require explicit confirmation (--confirm flag) for direct CL commands (Default).",
+              "Strictly block direct CL commands automatically.",
+              "Display an interactive modal confirmation dialog in VS Code for user approval.",
+              "Permit direct CL commands to execute without confirmation."
+            ],
+            "default": "prompt",
+            "markdownDescription": "Security policy governing direct IBM i CL commands (`/run-cl`). `'prompt'` requires confirmation (`--confirm`) (default), `'block'` rejects direct CL commands, `'modal'` shows VS Code popup dialog, `'allow'` permits execution without confirmation. Predefined workspace actions are exempted."
+          },
+          "code-for-ibmi-bridge.security.deployPolicy": {
+            "type": "string",
+            "order": 7,
+            "enum": [
+              "prompt",
+              "modal",
+              "block",
+              "allow"
+            ],
+            "enumDescriptions": [
+              "Prioritize explicit file selection (select method) or require user confirmation with change list for blanket deploys (Default).",
+              "Display an interactive modal confirmation dialog in VS Code showing the list of changed files.",
+              "Strictly block blanket deployments; only targeted file deployments via select method are permitted.",
+              "Permit deployments without confirmation prompts."
+            ],
+            "default": "prompt",
+            "markdownDescription": "Security policy governing workspace deployments to IBM i IFS. `'prompt'` requires file selection or user confirmation with the change list (default), `'modal'` shows VS Code dialog, `'block'` prohibits unselected deploys, `'allow'` permits deployment."
+          },
+          "code-for-ibmi-bridge.security.qshPolicy": {
+            "type": "string",
+            "order": 8,
+            "enum": [
+              "block",
+              "prompt",
+              "modal",
+              "allow"
+            ],
+            "enumDescriptions": [
+              "Strictly block all QSH shell commands and actions in QSH environment (Default).",
+              "Require AI agent or client to request user confirmation in chat before execution.",
+              "Display an interactive modal confirmation dialog in VS Code for user approval.",
+              "Permit execution of QSH commands and actions without restrictions."
+            ],
+            "default": "block",
+            "markdownDescription": "Security policy governing QSH commands and environments. `'block'` strictly disables QSH (default), `'prompt'` requires confirmation (`--confirm`), `'modal'` shows VS Code popup dialog, `'allow'` permits execution."
+          },
+          "code-for-ibmi-bridge.security.pasePolicy": {
+            "type": "string",
+            "order": 9,
+            "enum": [
+              "block",
+              "prompt",
+              "modal",
+              "allow"
+            ],
+            "enumDescriptions": [
+              "Strictly block all direct PASE shell execution automatically (Default).",
+              "Require explicit confirmation (--confirm flag) for direct PASE shell execution.",
+              "Display an interactive modal confirmation dialog in VS Code for PASE shell execution.",
+              "Permit PASE shell execution without restrictions (subject to destructive command checks)."
+            ],
+            "default": "block",
+            "markdownDescription": "Security policy governing IBM i PASE shell commands and environments. `'block'` strictly disables direct PASE shell execution (default), `'prompt'` requires confirmation (`--confirm`), `'modal'` shows VS Code popup dialog, `'allow'` permits execution."
+          }
+        }
+      },
+      {
+        "title": "Command Rules",
+        "order": 4,
+        "properties": {
+          "code-for-ibmi-bridge.security.customBlockedCommands": {
+            "type": "array",
+            "order": 1,
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "List of command names, prefixes, or regular expressions that are unconditionally blocked."
+          },
+          "code-for-ibmi-bridge.security.allowedCommands": {
+            "type": "array",
+            "order": 2,
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "Whitelist of command patterns or prefixes exempt from destructive checks."
+          },
+          "code-for-ibmi-bridge.security.customPromptCommands": {
+            "type": "array",
+            "order": 3,
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "List of additional command names, prefixes, or regular expressions that require interactive confirmation."
+          }
         }
       }
-    }
+    ]
   },
 
 

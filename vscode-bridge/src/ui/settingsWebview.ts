@@ -2,11 +2,30 @@ import * as vscode from 'vscode';
 import { BridgeServer } from '../server/httpServer';
 import { SecurityConfig } from '../security/guardrail';
 
+export interface SettingsPayload {
+  isRunning: boolean;
+  host: string;
+  port: number;
+  configuredPort: number;
+  token: string;
+  autoStart: boolean;
+  logCommands: boolean;
+  cliMode: string;
+  activeMethod: string;
+  isNpm: boolean;
+  isCli: boolean;
+  fallbackScript: string;
+  promptOnMissingNpm: boolean;
+  generateAgentDoc: boolean;
+  secConfig: SecurityConfig;
+}
+
 export class SettingsWebviewPanel {
   public static currentPanel: SettingsWebviewPanel | undefined;
   private readonly panel: vscode.WebviewPanel;
   private readonly extensionUri: vscode.Uri;
   private disposables: vscode.Disposable[] = [];
+  private isSaving: boolean = false;
 
   public static createOrShow(
     extensionUri: vscode.Uri,
@@ -18,7 +37,8 @@ export class SettingsWebviewPanel {
     getEffectiveCliMode: (npmInstalled: boolean, cliGlobalInstalled?: boolean) => { mode: string; activeMethod: string },
     checkNpmInstalled: () => Promise<boolean>,
     getFallbackScriptPath: () => string,
-    checkCodeforiGlobalInstalled?: () => Promise<boolean>
+    checkCodeforiGlobalInstalled?: () => Promise<boolean>,
+    onRestartServer?: () => Promise<void>
   ) {
     const column = vscode.window.activeTextEditor
       ? vscode.window.activeTextEditor.viewColumn
@@ -52,7 +72,8 @@ export class SettingsWebviewPanel {
       getEffectiveCliMode,
       checkNpmInstalled,
       getFallbackScriptPath,
-      checkCodeforiGlobalInstalled
+      checkCodeforiGlobalInstalled,
+      onRestartServer
     );
   }
 
@@ -67,33 +88,40 @@ export class SettingsWebviewPanel {
     private getEffectiveCliMode: (npmInstalled: boolean, cliGlobalInstalled?: boolean) => { mode: string; activeMethod: string },
     private checkNpmInstalled: () => Promise<boolean>,
     private getFallbackScriptPath: () => string,
-    private checkCodeforiGlobalInstalled?: () => Promise<boolean>
+    private checkCodeforiGlobalInstalled?: () => Promise<boolean>,
+    private onRestartServer?: () => Promise<void>
   ) {
     this.panel = panel;
     this.extensionUri = extensionUri;
 
-    // 1. Immediately render HTML synchronously so webview is never blank!
     const initialPayload = this.buildPayloadSync(false);
     this.panel.webview.html = this.getHtmlForWebview(initialPayload);
-
-    // 2. Perform async check and post syncState update
     this.update();
 
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
 
-    // Listen to messages from webview
     this.panel.webview.onDidReceiveMessage(
       async (message) => {
         switch (message.command) {
           case 'saveAllSettings': {
-            if (message.settings && typeof message.settings === 'object') {
-              const config = vscode.workspace.getConfiguration();
-              for (const [key, value] of Object.entries(message.settings)) {
-                await config.update(key, value, vscode.ConfigurationTarget.Global);
+            try {
+              this.isSaving = true;
+              if (message.settings && typeof message.settings === 'object') {
+                const config = vscode.workspace.getConfiguration();
+                for (const [key, value] of Object.entries(message.settings)) {
+                  await config.update(key, value, vscode.ConfigurationTarget.Global);
+                }
               }
+              vscode.window.showInformationMessage('Code for IBM i Bridge: Settings saved.');
+              this.panel.webview.postMessage({ command: 'savedAll', settings: message.settings });
+            } catch (err: any) {
+              const errMsg = err?.message || String(err);
+              vscode.window.showErrorMessage(`Code for IBM i Bridge: Failed to save settings: ${errMsg}`);
+              this.panel.webview.postMessage({ command: 'saveFailed', error: errMsg });
+            } finally {
+              this.isSaving = false;
+              this.refresh();
             }
-            vscode.window.showInformationMessage('Code for IBM i Bridge: Settings saved successfully.');
-            this.panel.webview.postMessage({ command: 'savedAll' });
             break;
           }
           case 'startServer': {
@@ -106,23 +134,33 @@ export class SettingsWebviewPanel {
             this.refresh();
             break;
           }
+          case 'restartServer': {
+            if (this.onRestartServer) {
+              await this.onRestartServer();
+            } else {
+              await this.onStopServer();
+              await this.onStartServer();
+            }
+            this.refresh();
+            break;
+          }
           case 'resetToken': {
             const confirm = await vscode.window.showWarningMessage(
-              'Are you sure you want to reset the Bridge authentication token? Any active CLI clients will need to be reloaded.',
+              'Reset the Bridge authentication token? Active CLI clients will reload from ~/.codefori/bridge.json.',
               { modal: true },
               'Reset Token'
             );
             if (confirm === 'Reset Token') {
               await this.onResetToken();
-              vscode.window.showInformationMessage('Code for IBM i Bridge: Authentication token reset successfully.');
+              vscode.window.showInformationMessage('Code for IBM i Bridge: Authentication token reset.');
               this.refresh();
             }
             break;
           }
           case 'copyText': {
             if (message.text) {
-              await vscode.env.clipboard.writeText(message.text);
-              vscode.window.showInformationMessage(`${message.label || 'Text'} copied to clipboard.`);
+              await vscode.env.clipboard.writeText(String(message.text));
+              vscode.window.showInformationMessage(`${message.label || 'Value'} copied to clipboard.`);
             }
             break;
           }
@@ -148,10 +186,9 @@ export class SettingsWebviewPanel {
       this.disposables
     );
 
-    // Listen for VS Code configuration changes and sync to webview
     vscode.workspace.onDidChangeConfiguration(
       (e) => {
-        if (e.affectsConfiguration('code-for-ibmi-bridge')) {
+        if (!this.isSaving && e.affectsConfiguration('code-for-ibmi-bridge')) {
           this.refresh();
         }
       },
@@ -173,7 +210,7 @@ export class SettingsWebviewPanel {
     }
   }
 
-  private buildPayloadSync(isNpm: boolean, isCli: boolean = false) {
+  private buildPayloadSync(isNpm: boolean, isCli: boolean = false): SettingsPayload {
     const isRunning = this.bridgeServer?.isRunning() ?? false;
     const host = this.bridgeServer?.getHost() ?? '127.0.0.1';
     const port = this.bridgeServer?.getPort() ?? 0;
@@ -219,29 +256,14 @@ export class SettingsWebviewPanel {
     }
   }
 
-  private getHtmlForWebview(data: {
-    isRunning: boolean;
-    host: string;
-    port: number;
-    configuredPort: number;
-    token: string;
-    autoStart: boolean;
-    logCommands: boolean;
-    cliMode: string;
-    activeMethod: string;
-    isNpm: boolean;
-    isCli: boolean;
-    fallbackScript: string;
-    promptOnMissingNpm: boolean;
-    generateAgentDoc: boolean;
-    secConfig: SecurityConfig;
-  }): string {
+  private getHtmlForWebview(data: SettingsPayload): string {
     const nonce = getNonce();
     const cspSource = this.panel.webview.cspSource;
+    const initialJson = JSON.stringify(data).replace(/</g, '\\u003c');
 
-    const allowedCmds = (data.secConfig.allowedCommands || []).join('\n');
-    const blockedCmds = (data.secConfig.customBlockedCommands || []).join('\n');
-    const promptCmds = (data.secConfig.customPromptCommands || []).join('\n');
+    const allowedCmds = escapeHtml((data.secConfig.allowedCommands || []).join('\n'));
+    const blockedCmds = escapeHtml((data.secConfig.customBlockedCommands || []).join('\n'));
+    const promptCmds = escapeHtml((data.secConfig.customPromptCommands || []).join('\n'));
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -252,292 +274,352 @@ export class SettingsWebviewPanel {
   <title>Code for IBM i Bridge Settings</title>
   <style>
     :root {
-      --font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif);
-      --bg-color: var(--vscode-editor-background, #1e1e1e);
-      --text-color: var(--vscode-editor-foreground, #cccccc);
-      --muted-color: var(--vscode-descriptionForeground, #888888);
-      --border-color: var(--vscode-settings-dropdownBorder, rgba(255, 255, 255, 0.12));
-      --dropdown-bg: var(--vscode-settings-dropdownBackground, #252526);
-      --dropdown-fg: var(--vscode-settings-dropdownForeground, #cccccc);
+      --font-sans: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif);
+      --font-mono: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+      --bg-editor: var(--vscode-editor-background);
+      --bg-surface: var(--vscode-sideBar-background, var(--vscode-editorWidget-background));
+      --bg-hover: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.08));
+      --bg-code: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.14));
+      --fg-primary: var(--vscode-foreground);
+      --fg-muted: var(--vscode-descriptionForeground);
+      --border-subtle: var(--vscode-panel-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.22)));
+      --border-input: var(--vscode-input-border, var(--border-subtle));
+      --bg-input: var(--vscode-input-background);
+      --fg-input: var(--vscode-input-foreground, var(--fg-primary));
+      --bg-dropdown: var(--vscode-dropdown-background, var(--bg-input));
+      --fg-dropdown: var(--vscode-dropdown-foreground, var(--fg-input));
+      --border-dropdown: var(--vscode-dropdown-border, var(--border-input));
+      --focus-border: var(--vscode-focusBorder, #007acc);
       --btn-bg: var(--vscode-button-background, #0e639c);
       --btn-fg: var(--vscode-button-foreground, #ffffff);
       --btn-hover: var(--vscode-button-hoverBackground, #1177bb);
-      --btn-sec-bg: var(--vscode-button-secondaryBackground, #3a3d41);
-      --btn-sec-fg: var(--vscode-button-secondaryForeground, #ffffff);
-      --btn-sec-hover: var(--vscode-button-secondaryHoverBackground, #45494e);
-      --tab-active-border: var(--vscode-panelTitleActiveBorder, #007acc);
-      --badge-success-bg: rgba(78, 201, 176, 0.18);
-      --badge-success-fg: #4ec9b0;
-      --badge-danger-bg: rgba(241, 76, 76, 0.18);
-      --badge-danger-fg: #f14c4c;
+      --btn-sec-bg: var(--vscode-button-secondaryBackground, rgba(128, 128, 128, 0.2));
+      --btn-sec-fg: var(--vscode-button-secondaryForeground, var(--fg-primary));
+      --btn-sec-hover: var(--vscode-button-secondaryHoverBackground, rgba(128, 128, 128, 0.3));
+      --modified-bar: var(--vscode-settings-modifiedItemIndicator, var(--focus-border));
+      --status-ok: var(--vscode-testing-iconPassed, #388a34);
+      --status-err: var(--vscode-testing-iconFailed, #f14c4c);
+      --status-warn: var(--vscode-editorWarning-foreground, #cca700);
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
 
     body {
-      font-family: var(--font-family);
-      background-color: var(--bg-color);
-      color: var(--text-color);
-      padding: 0;
+      font-family: var(--font-sans);
+      background-color: var(--bg-editor);
+      color: var(--fg-primary);
       font-size: 13px;
-      line-height: 1.5;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
     }
 
-    .container {
-      max-width: 960px;
+    .page {
+      max-width: 920px;
       margin: 0 auto;
-      padding: 0 32px 64px 32px;
+      padding: 0 28px 56px 28px;
     }
 
-    header {
+    /* Sticky Header */
+    .topbar {
       position: sticky;
       top: 0;
-      background-color: var(--bg-color);
-      z-index: 100;
+      z-index: 50;
+      background-color: var(--bg-editor);
+      border-bottom: 1px solid var(--border-subtle);
+      padding-top: 18px;
+    }
+
+    .topbar-row {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 16px 0;
-      border-bottom: 1px solid var(--border-color);
-      margin-bottom: 20px;
+      gap: 16px;
       flex-wrap: wrap;
-      gap: 12px;
+      margin-bottom: 14px;
     }
 
-    .header-title h1 {
-      font-size: 20px;
-      font-weight: 600;
-      letter-spacing: -0.2px;
-    }
-
-    .header-actions {
+    .title-block {
       display: flex;
       align-items: center;
       gap: 12px;
+      flex-wrap: wrap;
     }
 
-    .status-badge {
+    .title-block h1 {
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .status-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 5px 12px;
-      border-radius: 12px;
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 500;
-    }
-
-    .status-badge.running {
-      background-color: var(--badge-success-bg);
-      color: var(--badge-success-fg);
-    }
-
-    .status-badge.stopped {
-      background-color: var(--badge-danger-bg);
-      color: var(--badge-danger-fg);
+      padding: 2px 9px;
+      border-radius: 3px;
+      border: 1px solid var(--border-subtle);
+      background-color: var(--bg-surface);
+      color: var(--fg-primary);
     }
 
     .status-dot {
-      width: 8px;
-      height: 8px;
+      width: 7px;
+      height: 7px;
       border-radius: 50%;
-      background-color: currentColor;
+      flex-shrink: 0;
     }
 
-    .btn-save {
-      background-color: var(--btn-bg);
-      color: var(--btn-fg);
-      font-weight: 600;
-      padding: 6px 16px;
-      font-size: 12.5px;
-      border-radius: 4px;
-      border: none;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      transition: all 0.2s ease;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    .status-pill.running .status-dot {
+      background-color: var(--status-ok);
     }
 
-    .btn-save:hover {
-      background-color: var(--btn-hover);
+    .status-pill.stopped .status-dot {
+      background-color: var(--status-err);
     }
 
-    .btn-save.has-changes {
-      background-color: #2ea44f;
-      color: #ffffff;
-    }
-
-    .tabs-nav {
+    .topbar-actions {
       display: flex;
+      align-items: center;
       gap: 8px;
-      border-bottom: 1px solid var(--border-color);
-      margin-bottom: 24px;
+    }
+
+    .dirty-label {
+      font-size: 11.5px;
+      color: var(--fg-muted);
+      margin-right: 4px;
+      display: none;
+    }
+
+    .dirty-label.visible {
+      display: inline;
+      color: var(--status-warn);
+    }
+
+    .saved-label {
+      font-size: 11.5px;
+      color: var(--status-ok);
+      margin-right: 4px;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+    }
+
+    .saved-label.visible {
+      opacity: 1;
+    }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      gap: 4px;
       overflow-x: auto;
     }
 
     .tab-btn {
-      background: none;
+      background: transparent;
       border: none;
-      color: var(--muted-color);
+      border-bottom: 2px solid transparent;
+      color: var(--fg-muted);
       font-family: inherit;
-      font-size: 13px;
-      padding: 8px 16px 10px 16px;
-      cursor: pointer;
-      position: relative;
+      font-size: 12.5px;
       font-weight: 500;
-      transition: color 0.15s ease;
+      padding: 8px 14px;
+      cursor: pointer;
       white-space: nowrap;
+      transition: color 0.12s ease, border-color 0.12s ease;
     }
 
     .tab-btn:hover {
-      color: var(--text-color);
+      color: var(--fg-primary);
     }
 
     .tab-btn.active {
-      color: var(--text-color);
+      color: var(--fg-primary);
+      border-bottom-color: var(--vscode-panelTitleActiveBorder, var(--focus-border));
       font-weight: 600;
     }
 
-    .tab-btn.active::after {
-      content: '';
-      position: absolute;
-      bottom: -1px;
-      left: 0;
-      right: 0;
-      height: 2px;
-      background-color: var(--tab-active-border);
+    .tab-btn:focus-visible {
+      outline: 1px solid var(--focus-border);
+      outline-offset: -2px;
     }
 
     .tab-pane {
       display: none;
+      padding-top: 22px;
     }
 
     .tab-pane.active {
       display: block;
     }
 
-    .section {
-      margin-bottom: 32px;
+    /* Section Groups */
+    .group {
+      margin-bottom: 28px;
     }
 
-    .section-title {
-      font-size: 14px;
+    .group-header {
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-subtle);
+      margin-bottom: 2px;
+    }
+
+    .group-title {
+      font-size: 13px;
       font-weight: 600;
-      margin-bottom: 16px;
-      color: var(--text-color);
-      display: flex;
-      align-items: center;
-      gap: 8px;
+      color: var(--fg-primary);
     }
 
-    .setting-card {
-      background: rgba(255, 255, 255, 0.02);
-      border: 1px solid var(--border-color);
-      border-radius: 6px;
-      padding: 16px 20px;
-      margin-bottom: 16px;
+    .group-desc {
+      font-size: 12px;
+      color: var(--fg-muted);
+      margin-top: 2px;
+    }
+
+    /* Setting Rows (VS Code native flat row list) */
+    .setting-list {
       display: flex;
       flex-direction: column;
-      gap: 8px;
     }
 
-    .setting-header {
+    .setting-row {
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
-      gap: 16px;
+      gap: 24px;
+      padding: 13px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      border-left: 2px solid transparent;
+      transition: background-color 0.1s ease;
     }
 
-    .setting-info {
+    .setting-row:hover {
+      background-color: var(--bg-hover);
+    }
+
+    .setting-row.is-modified {
+      border-left-color: var(--modified-bar);
+    }
+
+    .setting-row.stacked {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+
+    .setting-meta {
       flex: 1;
+      min-width: 0;
     }
 
-    .setting-label {
-      font-weight: 500;
+    .setting-title-row {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .setting-title {
       font-size: 13px;
-      color: var(--text-color);
+      font-weight: 500;
+      color: var(--fg-primary);
+    }
+
+    .setting-key {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--fg-muted);
+      opacity: 0.85;
     }
 
     .setting-desc {
-      color: var(--muted-color);
       font-size: 12px;
-      margin-top: 4px;
-      line-height: 1.4;
+      color: var(--fg-muted);
+      margin-top: 3px;
+      max-width: 580px;
     }
 
     .setting-control {
-      min-width: 200px;
+      flex-shrink: 0;
       display: flex;
+      align-items: center;
       justify-content: flex-end;
+      gap: 8px;
+      min-width: 220px;
+      padding-top: 2px;
     }
 
-    select, input[type="text"], input[type="number"], textarea {
-      font-family: inherit;
-      font-size: 13px;
-      background-color: var(--dropdown-bg);
-      color: var(--dropdown-fg);
-      border: 1px solid var(--border-color);
+    /* Surface panels for runtime status / CLI summary / token */
+    .surface-panel {
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
       border-radius: 4px;
-      padding: 6px 10px;
-      outline: none;
+      padding: 14px 16px;
+      margin-top: 10px;
     }
 
-    select:focus, input:focus, textarea:focus {
-      border-color: var(--vscode-focusBorder, #007acc);
+    .runtime-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
     }
 
-    select {
-      cursor: pointer;
-      min-width: 200px;
+    .runtime-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
     }
 
-    input[type="number"] {
-      width: 120px;
+    .runtime-label {
+      font-size: 12.5px;
+      font-weight: 600;
     }
 
-    input[type="text"] {
-      width: 100%;
+    .runtime-sub {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--fg-muted);
     }
 
-    textarea {
-      width: 100%;
-      min-height: 80px;
-      resize: vertical;
-    }
-
-    .checkbox-container {
+    .btn-row {
       display: flex;
       align-items: center;
       gap: 8px;
-      cursor: pointer;
+      flex-wrap: wrap;
     }
 
-    input[type="checkbox"] {
-      cursor: pointer;
-      width: 16px;
-      height: 16px;
-      accent-color: var(--btn-bg);
-    }
-
+    /* Buttons */
     .btn {
       font-family: inherit;
       font-size: 12px;
       font-weight: 500;
-      padding: 6px 14px;
-      border-radius: 3px;
-      border: none;
+      padding: 5px 12px;
+      border-radius: 2px;
+      border: 1px solid transparent;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       gap: 6px;
       background-color: var(--btn-bg);
       color: var(--btn-fg);
-      transition: background-color 0.15s ease;
+      line-height: 1.4;
+      white-space: nowrap;
     }
 
-    .btn:hover {
+    .btn:hover:not(:disabled) {
       background-color: var(--btn-hover);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: default;
     }
 
     .btn-secondary {
@@ -545,432 +627,876 @@ export class SettingsWebviewPanel {
       color: var(--btn-sec-fg);
     }
 
-    .btn-secondary:hover {
+    .btn-secondary:hover:not(:disabled) {
       background-color: var(--btn-sec-hover);
     }
 
-    .btn-group {
-      display: flex;
-      gap: 8px;
-      margin-top: 12px;
-      flex-wrap: wrap;
+    .btn-ghost {
+      background-color: transparent;
+      color: var(--fg-muted);
+      border: 1px solid var(--border-subtle);
     }
 
-    .info-box {
-      background: rgba(255, 255, 255, 0.03);
-      border-left: 3px solid var(--tab-active-border);
-      padding: 12px 16px;
-      border-radius: 0 4px 4px 0;
-      margin-bottom: 20px;
-      font-size: 12px;
-      color: var(--muted-color);
+    .btn-ghost:hover:not(:disabled) {
+      color: var(--fg-primary);
+      background-color: var(--bg-hover);
     }
 
-    .info-box strong {
-      color: var(--text-color);
+    .btn:focus-visible {
+      outline: 1px solid var(--focus-border);
+      outline-offset: 1px;
     }
 
-    .save-indicator {
+    .icon {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
       display: inline-block;
-      font-size: 11px;
-      color: var(--badge-success-fg);
+    }
+
+    /* Inputs & Controls */
+    select, input[type="text"], input[type="password"], input[type="number"], textarea {
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      background-color: var(--bg-input);
+      color: var(--fg-input);
+      border: 1px solid var(--border-input);
+      border-radius: 2px;
+      padding: 4px 8px;
+      outline: none;
+    }
+
+    select {
+      background-color: var(--bg-dropdown);
+      color: var(--fg-dropdown);
+      border-color: var(--border-dropdown);
+      min-width: 220px;
+      cursor: pointer;
+      height: 28px;
+    }
+
+    input[type="number"] {
+      width: 110px;
+      height: 28px;
+      text-align: right;
+      font-family: var(--font-mono);
+    }
+
+    input[type="text"], input[type="password"] {
+      height: 28px;
+    }
+
+    textarea {
+      width: 100%;
+      min-height: 92px;
+      resize: vertical;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      padding: 8px 10px;
+    }
+
+    select:focus, input:focus, textarea:focus {
+      border-color: var(--focus-border);
+    }
+
+    /* Toggle Switch */
+    .switch {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      cursor: pointer;
+    }
+
+    .switch input {
+      position: absolute;
       opacity: 0;
-      transition: opacity 0.3s ease;
-      margin-left: 8px;
+      width: 0;
+      height: 0;
     }
 
-    .save-indicator.visible {
-      opacity: 1;
+    .switch-track {
+      width: 34px;
+      height: 18px;
+      background-color: var(--btn-sec-bg);
+      border: 1px solid var(--border-input);
+      border-radius: 9px;
+      position: relative;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
     }
 
-    #header-save-indicator.visible {
-      opacity: 1;
-      font-weight: 600;
+    .switch-thumb {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background-color: var(--fg-primary);
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      transition: transform 0.15s ease, background-color 0.15s ease;
     }
 
-    .code-snippet {
-      font-family: var(--vscode-editor-font-family, monospace);
-      background: rgba(0, 0, 0, 0.25);
-      padding: 2px 6px;
-      border-radius: 3px;
+    .switch input:checked + .switch-track {
+      background-color: var(--btn-bg);
+      border-color: var(--btn-bg);
+    }
+
+    .switch input:checked + .switch-track .switch-thumb {
+      transform: translateX(16px);
+      background-color: var(--btn-fg);
+    }
+
+    .switch input:focus-visible + .switch-track {
+      outline: 1px solid var(--focus-border);
+      outline-offset: 2px;
+    }
+
+    /* Key/Value Specs Grid */
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+
+    .kv-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .kv-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--fg-muted);
+    }
+
+    .kv-val {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--fg-primary);
+    }
+
+    .mono-box {
+      font-family: var(--font-mono);
       font-size: 11.5px;
+      background-color: var(--bg-code);
+      padding: 5px 8px;
+      border-radius: 2px;
+      border: 1px solid var(--border-subtle);
+      word-break: break-all;
+      color: var(--fg-primary);
+    }
+
+    .token-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      width: 100%;
+    }
+
+    .token-input {
+      flex: 1;
+      min-width: 240px;
+      max-width: 420px;
+      font-family: var(--font-mono) !important;
+      font-size: 12px !important;
+    }
+
+    .rule-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .count-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--fg-muted);
+      background-color: var(--bg-code);
+      padding: 1px 7px;
+      border-radius: 10px;
+    }
+
+    .callout {
+      background-color: var(--bg-surface);
+      border-left: 3px solid var(--focus-border);
+      border-top: 1px solid var(--border-subtle);
+      border-right: 1px solid var(--border-subtle);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 10px 14px;
+      border-radius: 0 3px 3px 0;
+      font-size: 12px;
+      color: var(--fg-muted);
+      margin-bottom: 20px;
+    }
+
+    .callout strong {
+      color: var(--fg-primary);
+    }
+
+    .unit-label {
+      font-size: 11.5px;
+      color: var(--fg-muted);
+      min-width: 42px;
+    }
+
+    @media (max-width: 680px) {
+      .setting-row {
+        flex-direction: column;
+        gap: 10px;
+      }
+      .setting-control {
+        min-width: 0;
+        width: 100%;
+        justify-content: flex-start;
+      }
     }
   </style>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div class="header-title">
-        <h1>Code for IBM i Bridge</h1>
+  <div class="page">
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="title-block">
+          <h1>Code for IBM i Bridge</h1>
+          <span id="badge-status" class="status-pill ${data.isRunning ? 'running' : 'stopped'}">
+            <span class="status-dot"></span>
+            <span id="status-text">${data.isRunning ? `Running · ${escapeHtml(data.host)}:${data.port}` : 'Stopped'}</span>
+          </span>
+        </div>
+        <div class="topbar-actions">
+          <span id="header-dirty-label" class="dirty-label">Unsaved changes</span>
+          <span id="header-save-indicator" class="saved-label">Saved</span>
+          <button type="button" id="btn-discard" class="btn btn-ghost" style="display: none;">Discard</button>
+          <button type="button" id="btn-save-all" class="btn" disabled>Save Changes</button>
+        </div>
       </div>
-      <div class="header-actions">
-        <span id="header-save-indicator" class="save-indicator">✓ Settings Saved</span>
-        <button id="btn-save-all" class="btn-save">
-          💾 Save Settings
-        </button>
-        <span id="badge-status" class="status-badge ${data.isRunning ? 'running' : 'stopped'}">
-          <span class="status-dot"></span>
-          <span id="status-text">${data.isRunning ? `Bridge Running (${data.host}:${data.port})` : 'Bridge Stopped'}</span>
-        </span>
-      </div>
+
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="server" role="tab">General &amp; Server</button>
+        <button type="button" class="tab-btn" data-tab="cli" role="tab">CLI &amp; Agents</button>
+        <button type="button" class="tab-btn" data-tab="security" role="tab">Security Policies</button>
+        <button type="button" class="tab-btn" data-tab="commands" role="tab">Command Rules</button>
+      </nav>
     </header>
 
-    <!-- Top Tab Navigation -->
-    <nav class="tabs-nav">
-      <button class="tab-btn active" data-tab="server">Server</button>
-      <button class="tab-btn" data-tab="cli">CLI Access</button>
-      <button class="tab-btn" data-tab="security">Security Policies</button>
-      <button class="tab-btn" data-tab="commands">Command Rules</button>
-    </nav>
-
-    <!-- TAB 1: BRIDGE SERVER (Active by default) -->
+    <!-- TAB 1: GENERAL & SERVER -->
     <div id="tab-server" class="tab-pane active">
-      <div class="section">
-        <h3 class="section-title">General Server Configuration</h3>
+      <section class="group">
+        <div class="group-header">
+          <div class="group-title">Runtime &amp; Lifecycle</div>
+          <div class="group-desc">Manage the local loopback HTTP bridge server process and diagnostic log.</div>
+        </div>
+        <div class="surface-panel">
+          <div class="runtime-bar">
+            <div class="runtime-meta">
+              <div id="server-lifecycle-title" class="runtime-label">${data.isRunning ? 'Bridge Server Active' : 'Bridge Server Stopped'}</div>
+              <div id="server-lifecycle-desc" class="runtime-sub">${data.isRunning ? `Listening on http://${escapeHtml(data.host)}:${data.port}` : 'Not listening'}</div>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btn-start-server" class="btn" style="display: ${!data.isRunning ? 'inline-flex' : 'none'};">Start Server</button>
+              <button type="button" id="btn-restart-server" class="btn btn-secondary" style="display: ${data.isRunning ? 'inline-flex' : 'none'};">Restart</button>
+              <button type="button" id="btn-stop-server" class="btn btn-secondary" style="display: ${data.isRunning ? 'inline-flex' : 'none'};">Stop</button>
+              <button type="button" id="btn-open-output" class="btn btn-ghost">View Output Log</button>
+            </div>
+          </div>
+        </div>
+      </section>
 
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <div class="setting-label">Server Port</div>
-              <div class="setting-desc">Port for the HTTP Bridge server (0 for ephemeral dynamic port allocation).</div>
+      <section class="group">
+        <div class="group-header">
+          <div class="group-title">Server Configuration</div>
+          <div class="group-desc">Startup behavior, port binding, and command execution logging.</div>
+        </div>
+        <div class="setting-list">
+          <div class="setting-row" data-setting-row="autoStart">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Auto-Start on Activation</span>
+                <span class="setting-key">code-for-ibmi-bridge.autoStart</span>
+              </div>
+              <div class="setting-desc">Automatically start the local HTTP bridge server when VS Code activates the extension.</div>
+            </div>
+            <div class="setting-control">
+              <label class="switch">
+                <input type="checkbox" id="check-autostart" ${data.autoStart ? 'checked' : ''}>
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row" data-setting-row="port">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Server Port</span>
+                <span class="setting-key">code-for-ibmi-bridge.port</span>
+              </div>
+              <div class="setting-desc">Loopback port for the HTTP bridge. Use 0 to allocate an ephemeral port dynamically.</div>
             </div>
             <div class="setting-control">
               <input type="number" id="input-port" min="0" max="65535" value="${data.configuredPort}">
+              <span class="unit-label">0 = auto</span>
             </div>
           </div>
-        </div>
 
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <label class="checkbox-container">
-                <input type="checkbox" id="check-autostart" ${data.autoStart ? 'checked' : ''}>
-                <span class="setting-label">Auto-Start Bridge Server</span>
-              </label>
-              <div class="setting-desc">Automatically start the Bridge HTTP server upon extension activation.</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <label class="checkbox-container">
-                <input type="checkbox" id="check-logcommands" ${data.logCommands ? 'checked' : ''}>
-                <span class="setting-label">Log Executed Commands & Results</span>
-              </label>
-              <div class="setting-desc">Log executed bridge commands, queries, and returned results to the "Code for IBM i Bridge" Output channel.</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <label class="checkbox-container">
-                <input type="checkbox" id="check-generate-agent-doc" ${data.generateAgentDoc ? 'checked' : ''}>
-                <span class="setting-label">Maintain AI Agent Guidelines (AGENTS.md)</span>
-              </label>
-              <div class="setting-desc">Prompt to create and maintain an AGENTS.md guide in workspace roots containing .vscode/actions.json with safe development workflows and guardrails for AI coding assistants.</div>
-              <div style="margin-top: 10px;">
-                <button type="button" id="btn-generate-agent-doc" class="btn btn-secondary">
-                  📖 Generate / Update AGENTS.md Now
-                </button>
+          <div class="setting-row" data-setting-row="logCommands">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Log Executed Commands &amp; Results</span>
+                <span class="setting-key">code-for-ibmi-bridge.logCommands</span>
               </div>
+              <div class="setting-desc">Write incoming bridge actions, CL commands, SQL queries, and returned payloads to the Bridge Output channel.</div>
+            </div>
+            <div class="setting-control">
+              <label class="switch">
+                <input type="checkbox" id="check-logcommands" ${data.logCommands ? 'checked' : ''}>
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+              </label>
             </div>
           </div>
         </div>
-      </div>
+      </section>
 
-      <div class="section">
-        <h3 class="section-title">Server Controls & Authentication</h3>
+      <section class="group">
+        <div class="group-header">
+          <div class="group-title">Authentication &amp; Discovery</div>
+          <div class="group-desc">Bearer credentials and local discovery file used by the CLI for automatic handshake.</div>
+        </div>
+        <div class="setting-list">
+          <div class="setting-row stacked">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Bearer Token</span>
+                <span class="setting-key">X-CodeForIBMi-Token</span>
+              </div>
+              <div class="setting-desc">Required on every local HTTP request to authenticate CLI sessions against this bridge instance.</div>
+            </div>
+            <div class="token-row">
+              <input type="password" id="token-display" class="token-input" value="${escapeHtml(data.token)}" readonly>
+              <button type="button" id="btn-toggle-token" class="btn btn-ghost">Reveal</button>
+              <button type="button" id="btn-copy-token" class="btn btn-secondary">Copy Token</button>
+              <button type="button" id="btn-reset-token" class="btn btn-secondary">Reset Token</button>
+            </div>
+          </div>
 
-        <div class="setting-card">
-          <div class="setting-info">
-            <div class="setting-label">Server Lifecycle</div>
-            <div id="server-lifecycle-desc" class="setting-desc">Status: <strong>${data.isRunning ? `Running at http://${data.host}:${data.port}` : 'Stopped'}</strong></div>
-            <div class="btn-group">
-              <button id="btn-stop-server" class="btn btn-secondary" style="display: ${data.isRunning ? 'inline-flex' : 'none'};">⏹ Stop Server</button>
-              <button id="btn-restart-server" class="btn btn-secondary" style="display: ${data.isRunning ? 'inline-flex' : 'none'};">🔄 Restart Server</button>
-              <button id="btn-start-server" class="btn" style="display: ${!data.isRunning ? 'inline-flex' : 'none'};">▶ Start Server</button>
-              <button id="btn-open-output" class="btn btn-secondary">📜 Open Bridge Output Log</button>
+          <div class="setting-row">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Discovery State File</span>
+              </div>
+              <div class="setting-desc">Written automatically on server start so CLI commands resolve host, port, and token without manual flags.</div>
+            </div>
+            <div class="setting-control">
+              <span class="mono-box">~/.codefori/bridge.json</span>
+              <button type="button" id="btn-copy-statepath" class="btn btn-ghost">Copy</button>
             </div>
           </div>
         </div>
-
-        <div class="setting-card">
-          <div class="setting-info">
-            <div class="setting-label">Authentication Token</div>
-            <div class="setting-desc">Secure bearer token required in <span class="code-snippet">X-CodeForIBMi-Token</span> header for API authentication.</div>
-            <div style="display: flex; gap: 8px; margin-top: 8px; align-items: center; flex-wrap: wrap;">
-              <input type="text" id="token-display" value="${data.token}" readonly style="max-width: 380px; font-family: monospace;">
-              <button id="btn-copy-token" class="btn btn-secondary">📋 Copy Token</button>
-              <button id="btn-reset-token" class="btn btn-secondary">🔄 Reset Token</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-card">
-          <div class="setting-info">
-            <div class="setting-label">Auto-Handshake State File</div>
-            <div class="setting-desc">CLI utilities discover this port and token automatically from:</div>
-            <div style="margin-top: 6px;">
-              <span class="code-snippet">~/.codefori/bridge.json</span>
-            </div>
-          </div>
-        </div>
-      </div>
+      </section>
     </div>
 
-    <!-- TAB 2: CLI ACCESS -->
+    <!-- TAB 2: CLI & AGENTS -->
     <div id="tab-cli" class="tab-pane">
-      <div class="section">
-        <h3 class="section-title">CLI Configuration</h3>
+      <section class="group">
+        <div class="group-header">
+          <div class="group-title">Detected CLI Environment</div>
+          <div class="group-desc">Live runtime detection for Node.js, the global npm CLI, and the zero-dependency shell script.</div>
+        </div>
+        <div class="surface-panel">
+          <div class="kv-grid">
+            <div class="kv-item">
+              <span class="kv-label">Node.js / npm</span>
+              <span id="kv-npm" class="kv-val">${data.isNpm ? 'Detected' : 'Not detected'}</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">Global npm CLI</span>
+              <span id="kv-globalcli" class="kv-val">${data.isCli ? 'Installed' : 'Not installed'}</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">Active Client</span>
+              <span id="kv-activeclient" class="kv-val">${data.activeMethod === 'npm' ? '@rishabkshk/codefori-cli' : 'codefori.sh (Git Bash / POSIX)'}</span>
+            </div>
+          </div>
+          <div style="margin-bottom: 12px;">
+            <div class="kv-label" style="margin-bottom: 4px;">Resolved Script / Binary Path</div>
+            <div id="script-path-display" class="mono-box">${escapeHtml(data.fallbackScript)}</div>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-copy-fallback" class="btn">Copy CLI Command</button>
+            <button type="button" id="btn-install-npm" class="btn btn-secondary">Install via npm</button>
+            <button type="button" id="btn-copy-path" class="btn btn-ghost">Copy PATH Export</button>
+            <button type="button" id="btn-copy-env" class="btn btn-ghost">Copy Env Vars</button>
+          </div>
+        </div>
+      </section>
 
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <div class="setting-label">CLI Interaction Mode</div>
-              <div class="setting-desc">
-                Select how agents and terminal utilities interact with Code for IBM i Bridge:
-                <br>• <strong>auto</strong>: Uses global npm package if installed, otherwise Git Bash / POSIX script (Default).
-                <br>• <strong>npm</strong>: Forces global Node.js CLI package (<span class="code-snippet">@rishabkshk/codefori-cli</span>).
-                <br>• <strong>curl</strong>: Forces zero-dependency Git Bash / POSIX script (<span class="code-snippet">codefori.sh</span>).
+      <section class="group">
+        <div class="group-header">
+          <div class="group-title">CLI Client Resolution</div>
+          <div class="group-desc">Control which CLI backend is advertised to terminals and AI coding agents.</div>
+        </div>
+        <div class="setting-list">
+          <div class="setting-row" data-setting-row="cliMode">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">CLI Interaction Mode</span>
+                <span class="setting-key">code-for-ibmi-bridge.cliMode</span>
               </div>
+              <div class="setting-desc">Prefer the global Node.js package when available (auto), force npm, or force the zero-dependency Git Bash / POSIX script.</div>
             </div>
             <div class="setting-control">
               <select id="select-climode">
-                <option value="auto" ${data.cliMode === 'auto' ? 'selected' : ''}>auto (Auto-detect: npm, else Git Bash / POSIX)</option>
+                <option value="auto" ${data.cliMode === 'auto' ? 'selected' : ''}>auto (Prefer npm, fallback curl)</option>
                 <option value="npm" ${data.cliMode === 'npm' ? 'selected' : ''}>npm (Node.js global package)</option>
                 <option value="curl" ${data.cliMode === 'curl' ? 'selected' : ''}>curl (Git Bash / POSIX script)</option>
               </select>
             </div>
           </div>
-        </div>
 
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <label class="checkbox-container">
+          <div class="setting-row" data-setting-row="promptOnMissingNpm">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Prompt When Node.js Is Missing</span>
+                <span class="setting-key">code-for-ibmi-bridge.promptOnMissingNpm</span>
+              </div>
+              <div class="setting-desc">Show a one-time notice with fallback shell instructions when npm is not detected on PATH.</div>
+            </div>
+            <div class="setting-control">
+              <label class="switch">
                 <input type="checkbox" id="check-prompt-npm" ${data.promptOnMissingNpm ? 'checked' : ''}>
-                <span class="setting-label">Prompt for npm Global Package</span>
+                <span class="switch-track"><span class="switch-thumb"></span></span>
               </label>
-              <div class="setting-desc">Display a prompt offering to install <span class="code-snippet">@rishabkshk/codefori-cli</span> when Node.js is detected.</div>
             </div>
           </div>
         </div>
+      </section>
 
-        <div class="setting-card">
-          <div class="setting-info">
-            <div class="setting-label">Command Line Access & Status</div>
-            <div id="cli-status-desc" class="setting-desc">
-              Node.js/npm detected: <strong>${data.isNpm ? 'Yes' : 'No'}</strong> &nbsp;|&nbsp; Active client: <strong>${data.activeMethod === 'npm' ? 'Node.js npm package' : 'Git Bash / POSIX script'}</strong>
-              <br><br>
-              In restricted enterprise environments without Node.js, run directly through <strong>Git Bash</strong> on Windows or any standard POSIX shell (Linux, macOS, WSL) using the zero-dependency script:
+      <section class="group">
+        <div class="group-header">
+          <div class="group-title">AI Agent Documentation</div>
+          <div class="group-desc">Keep workspace instructions synchronized for coding assistants when .vscode/actions.json exists.</div>
+        </div>
+        <div class="setting-list">
+          <div class="setting-row" data-setting-row="generateAgentDoc">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Maintain AGENTS.md Guidelines</span>
+                <span class="setting-key">code-for-ibmi-bridge.generateAgentDoc</span>
+              </div>
+              <div class="setting-desc">Prompt to create or silently refresh the managed bridge section inside workspace AGENTS.md files on startup.</div>
             </div>
-            <div style="margin-top: 8px;">
-              <span id="script-path-display" class="code-snippet">${data.fallbackScript}</span>
-            </div>
-            <div class="btn-group">
-              <button id="btn-copy-fallback" class="btn">📋 Copy Invocation Command</button>
-              <button id="btn-copy-path" class="btn btn-secondary">📋 Copy Add to PATH</button>
-              <button id="btn-install-npm" class="btn btn-secondary">📦 Install via npm</button>
-              <button id="btn-copy-env" class="btn btn-secondary">📋 Copy Shell Env</button>
+            <div class="setting-control">
+              <button type="button" id="btn-generate-agent-doc" class="btn btn-secondary">Sync Now</button>
+              <label class="switch">
+                <input type="checkbox" id="check-generate-agent-doc" ${data.generateAgentDoc ? 'checked' : ''}>
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+              </label>
             </div>
           </div>
         </div>
-      </div>
+      </section>
     </div>
 
     <!-- TAB 3: SECURITY POLICIES -->
     <div id="tab-security" class="tab-pane">
-      <div class="info-box">
-        <strong>Security Guardrails:</strong> Protect your connected IBM i system against unauthorized or unintended commands executed by external AI agents and automation scripts.
+      <div class="callout">
+        <strong>Security Guardrails:</strong> Every bridge request is verified for CLI origin, evaluated against policy mode (<strong>block</strong>, <strong>prompt</strong>, <strong>modal</strong>, or <strong>allow</strong>), and audited against destructive command patterns before touching IBM i.
       </div>
 
-      <div class="section">
-        <h3 class="section-title">Execution Policies</h3>
-
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <div class="setting-label">Destructive Commands Policy</div>
-              <div class="setting-desc">Policy for commands matching destructive patterns (DLTLIB, CLRPFM, PWRDWNSYS, SQL DROP, etc.).</div>
+      <section class="group">
+        <div class="group-header">
+          <div class="group-title">Access Control &amp; Inspection</div>
+          <div class="group-desc">Client identity enforcement, workspace action scanning, and confirmation timeout limits.</div>
+        </div>
+        <div class="setting-list">
+          <div class="setting-row" data-setting-row="requireCliClient">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Require Official CLI Client</span>
+                <span class="setting-key">code-for-ibmi-bridge.security.requireCliClient</span>
+              </div>
+              <div class="setting-desc">Block raw curl or ad-hoc HTTP requests to the bridge port and enforce requests from codefori / codefori.sh.</div>
             </div>
             <div class="setting-control">
-              <select id="select-policy">
-                <option value="prompt" ${data.secConfig.policy === 'prompt' ? 'selected' : ''}>prompt (Require in-chat confirmation)</option>
-                <option value="block" ${data.secConfig.policy === 'block' ? 'selected' : ''}>block (Strictly reject automatically)</option>
-                <option value="modal" ${data.secConfig.policy === 'modal' ? 'selected' : ''}>modal (Interactive VS Code dialog)</option>
-                <option value="allow" ${data.secConfig.policy === 'allow' ? 'selected' : ''}>allow (Permit execution)</option>
-              </select>
+              <label class="switch">
+                <input type="checkbox" id="check-require-cli" ${data.secConfig.requireCliClient !== false ? 'checked' : ''}>
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+              </label>
             </div>
           </div>
-        </div>
 
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <div class="setting-label">QSH Execution Policy</div>
-              <div class="setting-desc">Governs execution of QSH shell commands, STRQSH invocations, and QSH environment actions.</div>
+          <div class="setting-row" data-setting-row="enableActionInspection">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Inspect Workspace Actions</span>
+                <span class="setting-key">code-for-ibmi-bridge.security.enableActionInspection</span>
+              </div>
+              <div class="setting-desc">Scan commands resolved from .vscode/actions.json against destructive rules and blocked lists before execution.</div>
             </div>
             <div class="setting-control">
-              <select id="select-qsh">
-                <option value="block" ${data.secConfig.qshPolicy === 'block' ? 'selected' : ''}>block (Strictly disabled - Default)</option>
-                <option value="prompt" ${data.secConfig.qshPolicy === 'prompt' ? 'selected' : ''}>prompt (Require in-chat confirmation)</option>
-                <option value="modal" ${data.secConfig.qshPolicy === 'modal' ? 'selected' : ''}>modal (Interactive VS Code dialog)</option>
-                <option value="allow" ${data.secConfig.qshPolicy === 'allow' ? 'selected' : ''}>allow (Permit execution)</option>
-              </select>
+              <label class="switch">
+                <input type="checkbox" id="check-actioninsp" ${data.secConfig.enableActionInspection ? 'checked' : ''}>
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+              </label>
             </div>
           </div>
-        </div>
 
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <div class="setting-label">PASE Execution Policy</div>
-              <div class="setting-desc">Governs direct PASE shell execution (/run-command -Env pase) and PASE actions. Prevents bypassing QSH via PASE.</div>
-            </div>
-            <div class="setting-control">
-              <select id="select-pase">
-                <option value="block" ${data.secConfig.pasePolicy === 'block' ? 'selected' : ''}>block (Strictly disabled - Default)</option>
-                <option value="prompt" ${data.secConfig.pasePolicy === 'prompt' ? 'selected' : ''}>prompt (Require in-chat confirmation)</option>
-                <option value="modal" ${data.secConfig.pasePolicy === 'modal' ? 'selected' : ''}>modal (Interactive VS Code dialog)</option>
-                <option value="allow" ${data.secConfig.pasePolicy === 'allow' ? 'selected' : ''}>allow (Permit execution)</option>
-              </select>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <div class="setting-label">IBM i CL Commands Policy</div>
-              <div class="setting-desc">Governs direct IBM i CL commands (/run-cl). Predefined workspace actions are exempted.</div>
-            </div>
-            <div class="setting-control">
-              <select id="select-cl">
-                <option value="prompt" ${data.secConfig.clPolicy === 'prompt' ? 'selected' : ''}>prompt (Require in-chat confirmation - Default)</option>
-                <option value="block" ${data.secConfig.clPolicy === 'block' ? 'selected' : ''}>block (Strictly reject direct CL)</option>
-                <option value="modal" ${data.secConfig.clPolicy === 'modal' ? 'selected' : ''}>modal (Interactive VS Code dialog)</option>
-                <option value="allow" ${data.secConfig.clPolicy === 'allow' ? 'selected' : ''}>allow (Permit execution)</option>
-              </select>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <div class="setting-label">Workspace Deploy Policy</div>
-              <div class="setting-desc">Governs workspace deployments to IBM i IFS. Prioritizes explicit file selection (select method); prompts for unselected deploys.</div>
-            </div>
-            <div class="setting-control">
-              <select id="select-deploy">
-                <option value="prompt" ${data.secConfig.deployPolicy === 'prompt' ? 'selected' : ''}>prompt (Require file selection or confirmation - Default)</option>
-                <option value="modal" ${data.secConfig.deployPolicy === 'modal' ? 'selected' : ''}>modal (Interactive VS Code dialog with change list)</option>
-                <option value="block" ${data.secConfig.deployPolicy === 'block' ? 'selected' : ''}>block (Strictly prohibit blanket deploys)</option>
-                <option value="allow" ${data.secConfig.deployPolicy === 'allow' ? 'selected' : ''}>allow (Permit deployments)</option>
-              </select>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <div class="setting-label">SQL Execution Policy</div>
-              <div class="setting-desc">Governs SQL statements executed via bridge (/run-sql). By default, select-only permits read-only queries with zero friction.</div>
-            </div>
-            <div class="setting-control">
-              <select id="select-sql">
-                <option value="select-only" ${data.secConfig.sqlPolicy === 'select-only' ? 'selected' : ''}>select-only (Safe read-only queries only - Default)</option>
-                <option value="prompt" ${data.secConfig.sqlPolicy === 'prompt' ? 'selected' : ''}>prompt (Queries free, modifications require --confirm)</option>
-                <option value="modal" ${data.secConfig.sqlPolicy === 'modal' ? 'selected' : ''}>modal (Interactive VS Code dialog for writes)</option>
-                <option value="block" ${data.secConfig.sqlPolicy === 'block' ? 'selected' : ''}>block (Strictly disable all SQL execution)</option>
-                <option value="allow" ${data.secConfig.sqlPolicy === 'allow' ? 'selected' : ''}>allow (Permit all SQL statements)</option>
-              </select>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <div class="setting-label">Prompt Timeout (Seconds)</div>
-              <div class="setting-desc">Timeout to wait for user confirmation before automatically rejecting the command.</div>
+          <div class="setting-row" data-setting-row="promptTimeoutSeconds">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Modal Approval Timeout</span>
+                <span class="setting-key">code-for-ibmi-bridge.security.promptTimeoutSeconds</span>
+              </div>
+              <div class="setting-desc">Maximum time to wait for interactive approval in VS Code before automatically rejecting the request.</div>
             </div>
             <div class="setting-control">
               <input type="number" id="input-timeout" min="5" max="600" value="${data.secConfig.promptTimeoutSeconds ?? 60}">
+              <span class="unit-label">sec</span>
             </div>
           </div>
         </div>
+      </section>
 
-        <div class="setting-card">
-          <div class="setting-header">
-            <div class="setting-info">
-              <label class="checkbox-container">
-                <input type="checkbox" id="check-actioninsp" ${data.secConfig.enableActionInspection ? 'checked' : ''}>
-                <span class="setting-label">Enable Action Inspection</span>
-              </label>
-              <div class="setting-desc">Inspect commands defined in workspace actions (.vscode/actions.json) for destructive patterns before running.</div>
+      <section class="group">
+        <div class="group-header">
+          <div class="group-title">Execution Guardrails</div>
+          <div class="group-desc">Policy enforcement across destructive commands, SQL statements, direct CL calls, and deployments.</div>
+        </div>
+        <div class="setting-list">
+          <div class="setting-row" data-setting-row="policy">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Destructive Command Patterns</span>
+                <span class="setting-key">code-for-ibmi-bridge.security.policy</span>
+              </div>
+              <div class="setting-desc">Governs high-risk CL and SQL operations such as DLTLIB, DLTF, CLRPFM, DROP, and PWRDWNSYS.</div>
+            </div>
+            <div class="setting-control">
+              <select id="select-policy">
+                <option value="prompt" ${data.secConfig.policy === 'prompt' ? 'selected' : ''}>prompt (Require --confirm)</option>
+                <option value="modal" ${data.secConfig.policy === 'modal' ? 'selected' : ''}>modal (VS Code confirmation)</option>
+                <option value="block" ${data.secConfig.policy === 'block' ? 'selected' : ''}>block (Reject automatically)</option>
+                <option value="allow" ${data.secConfig.policy === 'allow' ? 'selected' : ''}>allow (Permit without prompt)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="setting-row" data-setting-row="sqlPolicy">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">SQL Statement Policy</span>
+                <span class="setting-key">code-for-ibmi-bridge.security.sqlPolicy</span>
+              </div>
+              <div class="setting-desc">Controls /run-sql execution. select-only permits read-only queries freely while blocking DML/DDL mutations.</div>
+            </div>
+            <div class="setting-control">
+              <select id="select-sql">
+                <option value="select-only" ${data.secConfig.sqlPolicy === 'select-only' ? 'selected' : ''}>select-only (Read-only queries)</option>
+                <option value="prompt" ${data.secConfig.sqlPolicy === 'prompt' ? 'selected' : ''}>prompt (Writes require --confirm)</option>
+                <option value="modal" ${data.secConfig.sqlPolicy === 'modal' ? 'selected' : ''}>modal (Writes show dialog)</option>
+                <option value="block" ${data.secConfig.sqlPolicy === 'block' ? 'selected' : ''}>block (Disable all SQL)</option>
+                <option value="allow" ${data.secConfig.sqlPolicy === 'allow' ? 'selected' : ''}>allow (Permit all SQL)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="setting-row" data-setting-row="clPolicy">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Direct CL Commands</span>
+                <span class="setting-key">code-for-ibmi-bridge.security.clPolicy</span>
+              </div>
+              <div class="setting-desc">Governs ad-hoc CL execution via /run-cl. Workspace actions configured in .vscode/actions.json are exempt.</div>
+            </div>
+            <div class="setting-control">
+              <select id="select-cl">
+                <option value="prompt" ${data.secConfig.clPolicy === 'prompt' ? 'selected' : ''}>prompt (Require --confirm)</option>
+                <option value="modal" ${data.secConfig.clPolicy === 'modal' ? 'selected' : ''}>modal (VS Code confirmation)</option>
+                <option value="block" ${data.secConfig.clPolicy === 'block' ? 'selected' : ''}>block (Reject direct CL)</option>
+                <option value="allow" ${data.secConfig.clPolicy === 'allow' ? 'selected' : ''}>allow (Permit direct CL)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="setting-row" data-setting-row="deployPolicy">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">Workspace IFS Deployments</span>
+                <span class="setting-key">code-for-ibmi-bridge.security.deployPolicy</span>
+              </div>
+              <div class="setting-desc">Prioritizes targeted file selection (--files) and enforces confirmation for blanket workspace deploys.</div>
+            </div>
+            <div class="setting-control">
+              <select id="select-deploy">
+                <option value="prompt" ${data.secConfig.deployPolicy === 'prompt' ? 'selected' : ''}>prompt (Blanket requires --confirm)</option>
+                <option value="modal" ${data.secConfig.deployPolicy === 'modal' ? 'selected' : ''}>modal (VS Code confirmation)</option>
+                <option value="block" ${data.secConfig.deployPolicy === 'block' ? 'selected' : ''}>block (Targeted files only)</option>
+                <option value="allow" ${data.secConfig.deployPolicy === 'allow' ? 'selected' : ''}>allow (Permit all deploys)</option>
+              </select>
             </div>
           </div>
         </div>
-      </div>
+      </section>
+
+      <section class="group">
+        <div class="group-header">
+          <div class="group-title">Shell Environments</div>
+          <div class="group-desc">Restricted POSIX and Qshell execution paths disabled by default to limit arbitrary shell access.</div>
+        </div>
+        <div class="setting-list">
+          <div class="setting-row" data-setting-row="qshPolicy">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">QSH Execution Policy</span>
+                <span class="setting-key">code-for-ibmi-bridge.security.qshPolicy</span>
+              </div>
+              <div class="setting-desc">Governs QSH shell commands, STRQSH invocations, and workspace actions targeting the QSH environment.</div>
+            </div>
+            <div class="setting-control">
+              <select id="select-qsh">
+                <option value="block" ${data.secConfig.qshPolicy === 'block' ? 'selected' : ''}>block (Disabled - Default)</option>
+                <option value="prompt" ${data.secConfig.qshPolicy === 'prompt' ? 'selected' : ''}>prompt (Require --confirm)</option>
+                <option value="modal" ${data.secConfig.qshPolicy === 'modal' ? 'selected' : ''}>modal (VS Code confirmation)</option>
+                <option value="allow" ${data.secConfig.qshPolicy === 'allow' ? 'selected' : ''}>allow (Permit QSH)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="setting-row" data-setting-row="pasePolicy">
+            <div class="setting-meta">
+              <div class="setting-title-row">
+                <span class="setting-title">PASE Execution Policy</span>
+                <span class="setting-key">code-for-ibmi-bridge.security.pasePolicy</span>
+              </div>
+              <div class="setting-desc">Governs direct PASE shell execution and PASE-targeted actions. Prevents shell bypass via QP2SHELL.</div>
+            </div>
+            <div class="setting-control">
+              <select id="select-pase">
+                <option value="block" ${data.secConfig.pasePolicy === 'block' ? 'selected' : ''}>block (Disabled - Default)</option>
+                <option value="prompt" ${data.secConfig.pasePolicy === 'prompt' ? 'selected' : ''}>prompt (Require --confirm)</option>
+                <option value="modal" ${data.secConfig.pasePolicy === 'modal' ? 'selected' : ''}>modal (VS Code confirmation)</option>
+                <option value="allow" ${data.secConfig.pasePolicy === 'allow' ? 'selected' : ''}>allow (Permit PASE)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
 
-    <!-- TAB 4: CUSTOM COMMAND RULES -->
+    <!-- TAB 4: COMMAND RULES -->
     <div id="tab-commands" class="tab-pane">
-      <div class="section">
-        <h3 class="section-title">Command Filters & Whitelist</h3>
-
-        <div class="setting-card">
-          <div class="setting-info">
-            <div class="setting-label">Allowed Commands Whitelist</div>
-            <div class="setting-desc">List of commands exempt from destructive checks (one command or prefix per line):</div>
-            <div style="margin-top: 8px;">
-              <textarea id="textarea-allowed" placeholder="e.g. DLTSPLF *SELECT">${allowedCmds}</textarea>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-card">
-          <div class="setting-info">
-            <div class="setting-label">Custom Blocked Commands</div>
-            <div class="setting-desc">List of command names, prefixes, or regex patterns that are unconditionally blocked (one per line):</div>
-            <div style="margin-top: 8px;">
-              <textarea id="textarea-blocked" placeholder="e.g. PWRDWNSYS">${blockedCmds}</textarea>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-card">
-          <div class="setting-info">
-            <div class="setting-label">Custom Prompt Commands</div>
-            <div class="setting-desc">List of additional command names, prefixes, or regex patterns that require interactive confirmation (one per line):</div>
-            <div style="margin-top: 8px;">
-              <textarea id="textarea-promptcmds" placeholder="e.g. ENDJOB">${promptCmds}</textarea>
-            </div>
-          </div>
-        </div>
+      <div class="callout">
+        <strong>Evaluation Order:</strong> Rules are checked top-to-bottom: <strong>1. Custom Blocked</strong> → <strong>2. Allowed Whitelist</strong> → <strong>3. Custom Prompt</strong> → <strong>4. Built-in Destructive Patterns</strong>. Enter one command name, prefix, or regular expression per line.
       </div>
+
+      <section class="group">
+        <div class="group-header">
+          <div class="group-title">Custom Command Filters</div>
+          <div class="group-desc">Override guardrail decisions for specific CL commands, prefixes, or regex patterns.</div>
+        </div>
+        <div class="setting-list">
+          <div class="setting-row stacked" data-setting-row="customBlockedCommands">
+            <div class="rule-header">
+              <div class="setting-meta">
+                <div class="setting-title-row">
+                  <span class="setting-title">Unconditionally Blocked Commands</span>
+                  <span class="setting-key">code-for-ibmi-bridge.security.customBlockedCommands</span>
+                </div>
+                <div class="setting-desc">Commands matching these patterns are rejected immediately regardless of --confirm or modal approval.</div>
+              </div>
+              <span id="count-blocked" class="count-badge">${(data.secConfig.customBlockedCommands || []).length} rules</span>
+            </div>
+            <textarea id="textarea-blocked" spellcheck="false" placeholder="PWRDWNSYS&#10;ENDSBS&#10;^RSTLIB\b">${blockedCmds}</textarea>
+          </div>
+
+          <div class="setting-row stacked" data-setting-row="allowedCommands">
+            <div class="rule-header">
+              <div class="setting-meta">
+                <div class="setting-title-row">
+                  <span class="setting-title">Allowed Commands Whitelist</span>
+                  <span class="setting-key">code-for-ibmi-bridge.security.allowedCommands</span>
+                </div>
+                <div class="setting-desc">Commands matching these entries bypass built-in destructive pattern prompts.</div>
+              </div>
+              <span id="count-allowed" class="count-badge">${(data.secConfig.allowedCommands || []).length} rules</span>
+            </div>
+            <textarea id="textarea-allowed" spellcheck="false" placeholder="DLTSPLF *SELECT&#10;CLRPFM FILE(QTEMP/*)">${allowedCmds}</textarea>
+          </div>
+
+          <div class="setting-row stacked" data-setting-row="customPromptCommands">
+            <div class="rule-header">
+              <div class="setting-meta">
+                <div class="setting-title-row">
+                  <span class="setting-title">Additional Prompt-Required Commands</span>
+                  <span class="setting-key">code-for-ibmi-bridge.security.customPromptCommands</span>
+                </div>
+                <div class="setting-desc">Extra commands or regex patterns that always require explicit confirmation before running.</div>
+              </div>
+              <span id="count-promptcmds" class="count-badge">${(data.secConfig.customPromptCommands || []).length} rules</span>
+            </div>
+            <textarea id="textarea-promptcmds" spellcheck="false" placeholder="ENDJOB&#10;CHGSYSVAL">${promptCmds}</textarea>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
 
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
 
-    // Persistent Tab State Management with Safe Fallback
-    const validTabs = ['server', 'cli', 'security', 'commands'];
-    const savedState = vscode.getState() || {};
-    let currentTab = (savedState.activeTab && validTabs.includes(savedState.activeTab)) ? savedState.activeTab : 'server';
+    let latestState = ${initialJson};
+    let savedSnapshot = extractEditableSnapshot(latestState);
+    let pendingSnapshot = null;
+    let isSavingUi = false;
     let hasUnsavedChanges = false;
 
-    function openTab(tabId) {
-      if (!validTabs.includes(tabId)) {
-        tabId = 'server';
+    const validTabs = ['server', 'cli', 'security', 'commands'];
+    const persistedState = vscode.getState() || {};
+    let currentTab = (persistedState.activeTab && validTabs.includes(persistedState.activeTab))
+      ? persistedState.activeTab
+      : 'server';
+
+    function extractEditableSnapshot(d) {
+      const s = (d && d.secConfig) ? d.secConfig : {};
+      return {
+        autoStart: Boolean(d.autoStart),
+        port: Number(d.configuredPort) || 0,
+        logCommands: Boolean(d.logCommands),
+        cliMode: d.cliMode || 'auto',
+        promptOnMissingNpm: Boolean(d.promptOnMissingNpm),
+        generateAgentDoc: Boolean(d.generateAgentDoc),
+        requireCliClient: s.requireCliClient !== false,
+        enableActionInspection: Boolean(s.enableActionInspection),
+        promptTimeoutSeconds: Number(s.promptTimeoutSeconds ?? 60),
+        policy: s.policy || 'prompt',
+        sqlPolicy: s.sqlPolicy || 'select-only',
+        clPolicy: s.clPolicy || 'prompt',
+        deployPolicy: s.deployPolicy || 'prompt',
+        qshPolicy: s.qshPolicy || 'block',
+        pasePolicy: s.pasePolicy || 'block',
+        customBlockedCommands: Array.isArray(s.customBlockedCommands) ? s.customBlockedCommands : [],
+        allowedCommands: Array.isArray(s.allowedCommands) ? s.allowedCommands : [],
+        customPromptCommands: Array.isArray(s.customPromptCommands) ? s.customPromptCommands : []
+      };
+    }
+
+    function parseLines(text) {
+      return String(text || '').split('\\n').map(v => v.trim()).filter(Boolean);
+    }
+
+    function readCurrentForm() {
+      const portRaw = parseInt(document.getElementById('input-port').value, 10);
+      const timeoutRaw = parseInt(document.getElementById('input-timeout').value, 10);
+      return {
+        autoStart: document.getElementById('check-autostart').checked,
+        port: Number.isNaN(portRaw) ? 0 : portRaw,
+        logCommands: document.getElementById('check-logcommands').checked,
+        cliMode: document.getElementById('select-climode').value,
+        promptOnMissingNpm: document.getElementById('check-prompt-npm').checked,
+        generateAgentDoc: document.getElementById('check-generate-agent-doc').checked,
+        requireCliClient: document.getElementById('check-require-cli').checked,
+        enableActionInspection: document.getElementById('check-actioninsp').checked,
+        promptTimeoutSeconds: Number.isNaN(timeoutRaw) ? 60 : timeoutRaw,
+        policy: document.getElementById('select-policy').value,
+        sqlPolicy: document.getElementById('select-sql').value,
+        clPolicy: document.getElementById('select-cl').value,
+        deployPolicy: document.getElementById('select-deploy').value,
+        qshPolicy: document.getElementById('select-qsh').value,
+        pasePolicy: document.getElementById('select-pase').value,
+        customBlockedCommands: parseLines(document.getElementById('textarea-blocked').value),
+        allowedCommands: parseLines(document.getElementById('textarea-allowed').value),
+        customPromptCommands: parseLines(document.getElementById('textarea-promptcmds').value)
+      };
+    }
+
+    function applyFormValues(snap) {
+      const setVal = (id, val) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.value = val; };
+      const setCheck = (id, val) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.checked = Boolean(val); };
+
+      setCheck('check-autostart', snap.autoStart);
+      setVal('input-port', snap.port);
+      setCheck('check-logcommands', snap.logCommands);
+      setVal('select-climode', snap.cliMode);
+      setCheck('check-prompt-npm', snap.promptOnMissingNpm);
+      setCheck('check-generate-agent-doc', snap.generateAgentDoc);
+      setCheck('check-require-cli', snap.requireCliClient);
+      setCheck('check-actioninsp', snap.enableActionInspection);
+      setVal('input-timeout', snap.promptTimeoutSeconds);
+      setVal('select-policy', snap.policy);
+      setVal('select-sql', snap.sqlPolicy);
+      setVal('select-cl', snap.clPolicy);
+      setVal('select-deploy', snap.deployPolicy);
+      setVal('select-qsh', snap.qshPolicy);
+      setVal('select-pase', snap.pasePolicy);
+      setVal('textarea-blocked', (snap.customBlockedCommands || []).join('\\n'));
+      setVal('textarea-allowed', (snap.allowedCommands || []).join('\\n'));
+      setVal('textarea-promptcmds', (snap.customPromptCommands || []).join('\\n'));
+
+      updateRuleCounts();
+      refreshDirtyState();
+    }
+
+    function arraysEqual(a, b) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
       }
+      return true;
+    }
+
+    function updateRuleCounts() {
+      const pairs = [
+        ['textarea-blocked', 'count-blocked'],
+        ['textarea-allowed', 'count-allowed'],
+        ['textarea-promptcmds', 'count-promptcmds']
+      ];
+      for (const [taId, badgeId] of pairs) {
+        const ta = document.getElementById(taId);
+        const badge = document.getElementById(badgeId);
+        if (ta && badge) {
+          const count = parseLines(ta.value).length;
+          badge.textContent = count + (count === 1 ? ' rule' : ' rules');
+        }
+      }
+    }
+
+    function refreshDirtyState() {
+      const current = readCurrentForm();
+      let dirty = false;
+
+      for (const key of Object.keys(savedSnapshot)) {
+        const curVal = current[key];
+        const savedVal = savedSnapshot[key];
+        const changed = Array.isArray(curVal)
+          ? !arraysEqual(curVal, savedVal || [])
+          : curVal !== savedVal;
+
+        if (changed) dirty = true;
+        const row = document.querySelector('[data-setting-row="' + key + '"]');
+        if (row) {
+          row.classList.toggle('is-modified', changed);
+        }
+      }
+
+      hasUnsavedChanges = dirty;
+      const saveBtn = document.getElementById('btn-save-all');
+      const discardBtn = document.getElementById('btn-discard');
+      const dirtyLabel = document.getElementById('header-dirty-label');
+
+      if (saveBtn) {
+        saveBtn.disabled = !dirty || isSavingUi;
+        if (!isSavingUi) saveBtn.textContent = 'Save Changes';
+      }
+      if (discardBtn) discardBtn.style.display = (dirty && !isSavingUi) ? 'inline-flex' : 'none';
+      if (dirtyLabel) dirtyLabel.classList.toggle('visible', dirty && !isSavingUi);
+    }
+
+    function openTab(tabId) {
+      if (!validTabs.includes(tabId)) tabId = 'server';
       currentTab = tabId;
       try {
         const s = vscode.getState() || {};
@@ -981,217 +1507,185 @@ export class SettingsWebviewPanel {
       document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
 
       const target = document.getElementById('tab-' + tabId);
-      if (target) {
-        target.classList.add('active');
-      }
-
-      const targetBtn = document.querySelector('.tab-btn[data-tab="' + tabId + '"]');
-      if (targetBtn) {
-        targetBtn.classList.add('active');
-      }
+      if (target) target.classList.add('active');
+      const btn = document.querySelector('.tab-btn[data-tab="' + tabId + '"]');
+      if (btn) btn.classList.add('active');
     }
 
-    // Attach Tab Button Listeners
     document.querySelectorAll('.tab-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        openTab(btn.getAttribute('data-tab'));
+      btn.addEventListener('click', () => openTab(btn.getAttribute('data-tab')));
+    });
+    openTab(currentTab);
+
+    document.querySelectorAll('input, select, textarea').forEach(el => {
+      if (el.id === 'token-display') return;
+      el.addEventListener('input', () => {
+        updateRuleCounts();
+        refreshDirtyState();
+      });
+      el.addEventListener('change', () => {
+        updateRuleCounts();
+        refreshDirtyState();
       });
     });
 
-    // Initialize with active tab
-    openTab(currentTab);
-
-    function markChanged() {
-      hasUnsavedChanges = true;
-      const saveBtn = document.getElementById('btn-save-all');
-      if (saveBtn) {
-        saveBtn.classList.add('has-changes');
-        saveBtn.innerHTML = '💾 Save Settings *';
-      }
-    }
-
-    // Attach change/input listeners to all controls
-    document.querySelectorAll('input, select, textarea').forEach(input => {
-      input.addEventListener('input', markChanged);
-      input.addEventListener('change', markChanged);
-    });
-
     function saveAllSettings() {
+      if (!hasUnsavedChanges || isSavingUi) return;
+      const f = readCurrentForm();
+      pendingSnapshot = f;
+      isSavingUi = true;
       const saveBtn = document.getElementById('btn-save-all');
+      const discardBtn = document.getElementById('btn-discard');
       if (saveBtn) {
-        saveBtn.innerHTML = '💾 Saving...';
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Saving...';
       }
+      if (discardBtn) discardBtn.style.display = 'none';
 
       const settings = {
-        'code-for-ibmi-bridge.port': parseInt(document.getElementById('input-port').value, 10) || 0,
-        'code-for-ibmi-bridge.autoStart': document.getElementById('check-autostart').checked,
-        'code-for-ibmi-bridge.logCommands': document.getElementById('check-logcommands').checked,
-        'code-for-ibmi-bridge.cliMode': document.getElementById('select-climode').value,
-        'code-for-ibmi-bridge.promptOnMissingNpm': document.getElementById('check-prompt-npm').checked,
-        'code-for-ibmi-bridge.generateAgentDoc': document.getElementById('check-generate-agent-doc').checked,
-        'code-for-ibmi-bridge.security.policy': document.getElementById('select-policy').value,
-        'code-for-ibmi-bridge.security.qshPolicy': document.getElementById('select-qsh').value,
-        'code-for-ibmi-bridge.security.pasePolicy': document.getElementById('select-pase').value,
-        'code-for-ibmi-bridge.security.clPolicy': document.getElementById('select-cl').value,
-        'code-for-ibmi-bridge.security.deployPolicy': document.getElementById('select-deploy').value,
-        'code-for-ibmi-bridge.security.sqlPolicy': document.getElementById('select-sql').value,
-        'code-for-ibmi-bridge.security.promptTimeoutSeconds': parseInt(document.getElementById('input-timeout').value, 10) || 60,
-        'code-for-ibmi-bridge.security.enableActionInspection': document.getElementById('check-actioninsp').checked,
-        'code-for-ibmi-bridge.security.allowedCommands': document.getElementById('textarea-allowed').value.split('\\n').map(s => s.trim()).filter(Boolean),
-        'code-for-ibmi-bridge.security.customBlockedCommands': document.getElementById('textarea-blocked').value.split('\\n').map(s => s.trim()).filter(Boolean),
-        'code-for-ibmi-bridge.security.customPromptCommands': document.getElementById('textarea-promptcmds').value.split('\\n').map(s => s.trim()).filter(Boolean)
+        'code-for-ibmi-bridge.autoStart': f.autoStart,
+        'code-for-ibmi-bridge.port': f.port,
+        'code-for-ibmi-bridge.logCommands': f.logCommands,
+        'code-for-ibmi-bridge.cliMode': f.cliMode,
+        'code-for-ibmi-bridge.promptOnMissingNpm': f.promptOnMissingNpm,
+        'code-for-ibmi-bridge.generateAgentDoc': f.generateAgentDoc,
+        'code-for-ibmi-bridge.security.requireCliClient': f.requireCliClient,
+        'code-for-ibmi-bridge.security.enableActionInspection': f.enableActionInspection,
+        'code-for-ibmi-bridge.security.promptTimeoutSeconds': f.promptTimeoutSeconds,
+        'code-for-ibmi-bridge.security.policy': f.policy,
+        'code-for-ibmi-bridge.security.sqlPolicy': f.sqlPolicy,
+        'code-for-ibmi-bridge.security.clPolicy': f.clPolicy,
+        'code-for-ibmi-bridge.security.deployPolicy': f.deployPolicy,
+        'code-for-ibmi-bridge.security.qshPolicy': f.qshPolicy,
+        'code-for-ibmi-bridge.security.pasePolicy': f.pasePolicy,
+        'code-for-ibmi-bridge.security.customBlockedCommands': f.customBlockedCommands,
+        'code-for-ibmi-bridge.security.allowedCommands': f.allowedCommands,
+        'code-for-ibmi-bridge.security.customPromptCommands': f.customPromptCommands
       };
 
       vscode.postMessage({ command: 'saveAllSettings', settings });
     }
 
-    const saveBtn = document.getElementById('btn-save-all');
-    if (saveBtn) {
-      saveBtn.addEventListener('click', saveAllSettings);
-    }
+    document.getElementById('btn-save-all').addEventListener('click', saveAllSettings);
+    document.getElementById('btn-discard').addEventListener('click', () => applyFormValues(savedSnapshot));
 
-    // Shortcut: Ctrl+S / Cmd+S saves settings
     window.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         saveAllSettings();
       }
     });
 
-    function showSaved(indicatorId) {
-      if (!indicatorId) return;
-      const el = document.getElementById('save-' + indicatorId) || document.getElementById(indicatorId);
-      if (el) {
-        el.classList.add('visible');
-        setTimeout(() => el.classList.remove('visible'), 2500);
+    function post(command, extra = {}) {
+      vscode.postMessage({ command, ...extra });
+    }
+
+    document.getElementById('btn-start-server').addEventListener('click', () => post('startServer'));
+    document.getElementById('btn-stop-server').addEventListener('click', () => post('stopServer'));
+    document.getElementById('btn-restart-server').addEventListener('click', () => post('restartServer'));
+    document.getElementById('btn-open-output').addEventListener('click', () => post('showOutput'));
+    document.getElementById('btn-reset-token').addEventListener('click', () => post('resetToken'));
+    document.getElementById('btn-install-npm').addEventListener('click', () => post('installNpmCli'));
+    document.getElementById('btn-generate-agent-doc').addEventListener('click', () => post('generateAgentDoc'));
+
+    document.getElementById('btn-toggle-token').addEventListener('click', () => {
+      const input = document.getElementById('token-display');
+      const btn = document.getElementById('btn-toggle-token');
+      if (input.type === 'password') {
+        input.type = 'text';
+        btn.textContent = 'Hide';
+      } else {
+        input.type = 'password';
+        btn.textContent = 'Reveal';
       }
-    }
+    });
 
-    function sendMessage(command, data = {}) {
-      vscode.postMessage({ command, ...data });
-    }
+    document.getElementById('btn-copy-token').addEventListener('click', () => {
+      post('copyText', { text: latestState.token || '', label: 'Authentication Token' });
+    });
 
-    // Attach Server Lifecycle Button Listeners
-    const btnStop = document.getElementById('btn-stop-server');
-    if (btnStop) btnStop.addEventListener('click', () => sendMessage('stopServer'));
-    const btnRestart = document.getElementById('btn-restart-server');
-    if (btnRestart) btnRestart.addEventListener('click', () => sendMessage('startServer'));
-    const btnStart = document.getElementById('btn-start-server');
-    if (btnStart) btnStart.addEventListener('click', () => sendMessage('startServer'));
-    const btnOpenOutput = document.getElementById('btn-open-output');
-    if (btnOpenOutput) btnOpenOutput.addEventListener('click', () => sendMessage('showOutput'));
+    document.getElementById('btn-copy-statepath').addEventListener('click', () => {
+      post('copyText', { text: '~/.codefori/bridge.json', label: 'Discovery State Path' });
+    });
 
-    // Attach Token Button Listeners
-    const btnCopyToken = document.getElementById('btn-copy-token');
-    if (btnCopyToken) {
-      btnCopyToken.addEventListener('click', () => {
-        const token = document.getElementById('token-display').value;
-        vscode.postMessage({ command: 'copyText', text: token, label: 'Authentication Token' });
-      });
-    }
+    document.getElementById('btn-copy-fallback').addEventListener('click', () => {
+      let cmd = 'codefori status';
+      if (latestState.activeMethod !== 'npm' && latestState.fallbackScript) {
+        const script = String(latestState.fallbackScript).replace(/\\\\/g, '/');
+        cmd = 'sh "' + script + '" status';
+      }
+      post('copyText', { text: cmd, label: 'CLI Status Command' });
+    });
 
-    const btnResetToken = document.getElementById('btn-reset-token');
-    if (btnResetToken) {
-      btnResetToken.addEventListener('click', () => sendMessage('resetToken'));
-    }
+    document.getElementById('btn-copy-path').addEventListener('click', () => {
+      post('copyText', { text: 'export PATH="$HOME/.codefori/bin:$PATH"', label: 'PATH Export' });
+    });
 
-    // Attach CLI Button Listeners
-    const btnCopyFallback = document.getElementById('btn-copy-fallback');
-    if (btnCopyFallback) {
-      btnCopyFallback.addEventListener('click', () => {
-        const script = "${escapeJs(data.fallbackScript)}".replace(/\\\\/g, '/');
-        const cmd = 'sh "' + script + '" status';
-        vscode.postMessage({ command: 'copyText', text: cmd, label: 'CLI Invocation Command' });
-      });
-    }
+    document.getElementById('btn-copy-env').addEventListener('click', () => {
+      const cmd = 'export CODEFORI_HOST=' + (latestState.host || '127.0.0.1')
+        + ' CODEFORI_PORT=' + (latestState.port || 0)
+        + ' CODEFORI_TOKEN=' + (latestState.token || '');
+      post('copyText', { text: cmd, label: 'CLI Environment Export' });
+    });
 
-    const btnCopyPath = document.getElementById('btn-copy-path');
-    if (btnCopyPath) {
-      btnCopyPath.addEventListener('click', () => {
-        const cmd = 'export PATH="$HOME/.codefori/bin:$PATH"';
-        vscode.postMessage({ command: 'copyText', text: cmd, label: 'Add to PATH (Git Bash / POSIX)' });
-      });
-    }
-
-    const btnInstallNpm = document.getElementById('btn-install-npm');
-    if (btnInstallNpm) {
-      btnInstallNpm.addEventListener('click', () => sendMessage('installNpmCli'));
-    }
-
-    const btnGenerateAgent = document.getElementById('btn-generate-agent-doc');
-    if (btnGenerateAgent) {
-      btnGenerateAgent.addEventListener('click', () => sendMessage('generateAgentDoc'));
-    }
-
-    const btnCopyEnv = document.getElementById('btn-copy-env');
-    if (btnCopyEnv) {
-      btnCopyEnv.addEventListener('click', () => {
-        const cmd = "export CODEFORI_HOST=${data.host} CODEFORI_PORT=${data.port} CODEFORI_TOKEN=${data.token}";
-        vscode.postMessage({ command: 'copyText', text: cmd, label: 'CLI Environment Export' });
-      });
-    }
-
-    // Listen to messages from extension without re-rendering HTML
     window.addEventListener('message', (event) => {
       const msg = event.data;
       if (msg.command === 'savedAll') {
-        hasUnsavedChanges = false;
-        showSaved('header-save-indicator');
-        const saveBtn = document.getElementById('btn-save-all');
-        if (saveBtn) {
-          saveBtn.classList.remove('has-changes');
-          saveBtn.innerHTML = '✓ Settings Saved';
-          setTimeout(() => {
-            if (!hasUnsavedChanges) {
-              saveBtn.innerHTML = '💾 Save Settings';
-            }
-          }, 2500);
+        isSavingUi = false;
+        if (pendingSnapshot) {
+          savedSnapshot = pendingSnapshot;
+          pendingSnapshot = null;
         }
+        hasUnsavedChanges = false;
+        const saveBtn = document.getElementById('btn-save-all');
+        const savedInd = document.getElementById('header-save-indicator');
+        if (saveBtn) saveBtn.textContent = 'Save Changes';
+        if (savedInd) {
+          savedInd.classList.add('visible');
+          setTimeout(() => savedInd.classList.remove('visible'), 2200);
+        }
+        refreshDirtyState();
+      } else if (msg.command === 'saveFailed') {
+        isSavingUi = false;
+        pendingSnapshot = null;
+        refreshDirtyState();
       } else if (msg.command === 'syncState' && msg.data) {
         const d = msg.data;
-        if (!hasUnsavedChanges) {
-          const setVal = (id, val) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.value = val; };
-          const setCheck = (id, val) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.checked = Boolean(val); };
-
-          setVal('input-port', d.configuredPort);
-          setCheck('check-autostart', d.autoStart);
-          setCheck('check-logcommands', d.logCommands);
-          setVal('select-climode', d.cliMode);
-          setCheck('check-prompt-npm', d.promptOnMissingNpm);
-          setCheck('check-generate-agent-doc', d.generateAgentDoc);
-          setVal('select-policy', d.secConfig?.policy || 'prompt');
-          setVal('select-qsh', d.secConfig?.qshPolicy || 'block');
-          setVal('select-pase', d.secConfig?.pasePolicy || 'block');
-          setVal('select-cl', d.secConfig?.clPolicy || 'prompt');
-          setVal('select-deploy', d.secConfig?.deployPolicy || 'prompt');
-          setVal('select-sql', d.secConfig?.sqlPolicy || 'select-only');
-          setVal('input-timeout', d.secConfig?.promptTimeoutSeconds ?? 60);
-          setCheck('check-actioninsp', d.secConfig?.enableActionInspection);
+        latestState = d;
+        if (!isSavingUi) {
+          savedSnapshot = extractEditableSnapshot(d);
+          if (!hasUnsavedChanges) {
+            applyFormValues(savedSnapshot);
+          }
         }
 
-        // Status badge & token always update
         const badge = document.getElementById('badge-status');
         const statusText = document.getElementById('status-text');
         if (badge && statusText) {
-          badge.className = 'status-badge ' + (d.isRunning ? 'running' : 'stopped');
-          statusText.textContent = d.isRunning ? ('Bridge Running (' + d.host + ':' + d.port + ')') : 'Bridge Stopped';
+          badge.className = 'status-pill ' + (d.isRunning ? 'running' : 'stopped');
+          statusText.textContent = d.isRunning ? ('Running · ' + d.host + ':' + d.port) : 'Stopped';
         }
 
+        const lifecycleTitle = document.getElementById('server-lifecycle-title');
         const lifecycleDesc = document.getElementById('server-lifecycle-desc');
-        if (lifecycleDesc) {
-          lifecycleDesc.innerHTML = 'Status: <strong>' + (d.isRunning ? ('Running at http://' + d.host + ':' + d.port) : 'Stopped') + '</strong>';
-        }
+        if (lifecycleTitle) lifecycleTitle.textContent = d.isRunning ? 'Bridge Server Active' : 'Bridge Server Stopped';
+        if (lifecycleDesc) lifecycleDesc.textContent = d.isRunning ? ('Listening on http://' + d.host + ':' + d.port) : 'Not listening';
 
-        const btnStop = document.getElementById('btn-stop-server');
-        if (btnStop) btnStop.style.display = d.isRunning ? 'inline-flex' : 'none';
-        const btnRestart = document.getElementById('btn-restart-server');
-        if (btnRestart) btnRestart.style.display = d.isRunning ? 'inline-flex' : 'none';
-        const btnStart = document.getElementById('btn-start-server');
-        if (btnStart) btnStart.style.display = !d.isRunning ? 'inline-flex' : 'none';
+        document.getElementById('btn-stop-server').style.display = d.isRunning ? 'inline-flex' : 'none';
+        document.getElementById('btn-restart-server').style.display = d.isRunning ? 'inline-flex' : 'none';
+        document.getElementById('btn-start-server').style.display = !d.isRunning ? 'inline-flex' : 'none';
 
-        // Token display
-        const tokenDisplay = document.getElementById('token-display');
-        if (tokenDisplay) tokenDisplay.value = d.token || '';
+        const tokenInput = document.getElementById('token-display');
+        if (tokenInput) tokenInput.value = d.token || '';
+
+        const kvNpm = document.getElementById('kv-npm');
+        const kvCli = document.getElementById('kv-globalcli');
+        const kvActive = document.getElementById('kv-activeclient');
+        const scriptDisplay = document.getElementById('script-path-display');
+        if (kvNpm) kvNpm.textContent = d.isNpm ? 'Detected' : 'Not detected';
+        if (kvCli) kvCli.textContent = d.isCli ? 'Installed' : 'Not installed';
+        if (kvActive) kvActive.textContent = d.activeMethod === 'npm' ? '@rishabkshk/codefori-cli' : 'codefori.sh (Git Bash / POSIX)';
+        if (scriptDisplay) scriptDisplay.textContent = d.fallbackScript || '';
       }
     });
   </script>
@@ -1209,6 +1703,11 @@ function getNonce(): string {
   return text;
 }
 
-function escapeJs(str: string): string {
-  return (str || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, "\\'");
+function escapeHtml(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }

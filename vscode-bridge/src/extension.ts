@@ -212,9 +212,12 @@ export async function activate(context: vscode.ExtensionContext) {
     await context.globalState.update(TOKEN_KEY, newToken);
     if (bridgeServer) {
       bridgeServer.updateToken(newToken);
-      writeBridgeStateFile(bridgeServer.getHost(), bridgeServer.getPort(), newToken);
+      const { extra } = await resolveCliMetadata(context.extensionPath);
+      writeBridgeStateFile(bridgeServer.getHost(), bridgeServer.getPort(), newToken, extra);
     }
     outputChannel?.appendLine(`[Bridge] Token was reset: ${newToken}`);
+    sidebarProvider?.refresh();
+    SettingsWebviewPanel.currentPanel?.refresh();
     vscode.window.showInformationMessage('Code for IBM i Bridge: Authentication token has been reset.');
     return newToken;
   };
@@ -509,7 +512,7 @@ export async function activate(context: vscode.ExtensionContext) {
     }
   };
 
-  const configureSecurityCmd = async () => {
+  const configureSecurityCmd = async (preselectedCategory?: string | unknown) => {
     const config = getSecurityConfig();
 
     const categoryChoices = [
@@ -551,7 +554,11 @@ export async function activate(context: vscode.ExtensionContext) {
       }
     ];
 
-    const chosenCategory = await vscode.window.showQuickPick(categoryChoices, {
+    const preselected = typeof preselectedCategory === 'string'
+      ? categoryChoices.find(c => c.id === preselectedCategory)
+      : undefined;
+
+    const chosenCategory = preselected ?? await vscode.window.showQuickPick(categoryChoices, {
       placeHolder: 'Select security guardrail area to configure'
     });
 
@@ -604,6 +611,12 @@ export async function activate(context: vscode.ExtensionContext) {
     }
   };
 
+  const restartCmd = async () => {
+    await stopBridgeServer();
+    await startCmd();
+    sidebarProvider?.refresh();
+  };
+
   const openSettingsCmd = () => {
     SettingsWebviewPanel.createOrShow(
       context.extensionUri,
@@ -615,7 +628,8 @@ export async function activate(context: vscode.ExtensionContext) {
       getEffectiveCliMode,
       checkNpmInstalled,
       () => getCliBinaryPath(context.extensionPath),
-      () => checkCodeforiGlobalInstalled(context.extensionPath)
+      () => checkCodeforiGlobalInstalled(context.extensionPath),
+      restartCmd
     );
   };
 
@@ -627,7 +641,12 @@ export async function activate(context: vscode.ExtensionContext) {
     () => checkCodeforiGlobalInstalled(context.extensionPath)
   );
   context.subscriptions.push(
-    vscode.window.registerTreeDataProvider('codeForIBMiBridge.sidebar', sidebarProvider)
+    vscode.window.registerTreeDataProvider('codeForIBMiBridge.sidebar', sidebarProvider),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('code-for-ibmi-bridge')) {
+        sidebarProvider?.refresh();
+      }
+    })
   );
 
   const showStatusCmd = async () => {
@@ -773,12 +792,16 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('codeForIBMiBridge.openSettings', openSettingsCmd),
     vscode.commands.registerCommand('codeForIBMiBridge.start', async () => { await startCmd(); sidebarProvider?.refresh(); }),
     vscode.commands.registerCommand('codeForIBMiBridge.stop', async () => { await stopCmd(); sidebarProvider?.refresh(); }),
+    vscode.commands.registerCommand('codeForIBMiBridge.restart', restartCmd),
     vscode.commands.registerCommand('codeForIBMiBridge.resetToken', resetTokenCmd),
     vscode.commands.registerCommand('codeForIBMiBridge.configureSecurity', configureSecurityCmd),
     vscode.commands.registerCommand('codeForIBMiBridge.configureCliMode', configureCliModeCmd),
     vscode.commands.registerCommand('codeForIBMiBridge.showStatus', showStatusCmd),
     vscode.commands.registerCommand('codeForIBMiBridge.showOutput', () => {
       outputChannel?.show(true);
+    }),
+    vscode.commands.registerCommand('codeForIBMiBridge.refreshSidebar', () => {
+      sidebarProvider?.refresh();
     }),
     vscode.commands.registerCommand('codeForIBMiBridge.copyCurlCommand', copyCurlCommandCmd),
     vscode.commands.registerCommand('codeForIBMiBridge.installNpmCli', installNpmCliCmd),
@@ -842,23 +865,35 @@ async function startBridgeServer(port: number, context: vscode.ExtensionContext)
   }
 
   // Write discoverable bridge state for CLI auto-handshake
-  const isNpm = await checkNpmInstalled();
-  const isCli = isNpm ? await checkCodeforiGlobalInstalled(context.extensionPath) : false;
-  const { mode: configuredCliMode, activeMethod: currentActiveMethod } = getEffectiveCliMode(isNpm, isCli, context.extensionPath);
-  const cliPath = getCliBinaryPath(context.extensionPath, currentActiveMethod);
-  const cliCmd = currentActiveMethod === 'npm' ? 'codefori' : getCliInvocationCommand(cliPath);
-  const docCliCmd = getDocCliCommand(currentActiveMethod);
-  writeBridgeStateFile(host, activePort, token, {
-    cliMode: configuredCliMode,
-    activeMethod: currentActiveMethod,
-    cliBinary: cliPath,
-    cliCommand: cliCmd,
-    preferredClient: 'codefori',
-    agentInstructions: `Always interact with Code for IBM i using the CLI command: ${cliCmd} <subcommand>. Direct raw curl/HTTP access is disabled by security guardrails.`,
-    fallbackScript: cliPath
-  });
+  const { docCliCmd, extra } = await resolveCliMetadata(context.extensionPath);
+  writeBridgeStateFile(host, activePort, token, extra);
   promptAndSyncAgentDoc(vscode.workspace.workspaceFolders, docCliCmd);
   sidebarProvider?.refresh();
+  SettingsWebviewPanel.currentPanel?.refresh();
+}
+
+async function resolveCliMetadata(extensionPath: string): Promise<{
+  docCliCmd: string;
+  extra: Record<string, any>;
+}> {
+  const isNpm = await checkNpmInstalled();
+  const isCli = isNpm ? await checkCodeforiGlobalInstalled(extensionPath) : false;
+  const { mode: configuredCliMode, activeMethod: currentActiveMethod } = getEffectiveCliMode(isNpm, isCli, extensionPath);
+  const cliPath = getCliBinaryPath(extensionPath, currentActiveMethod);
+  const cliCmd = currentActiveMethod === 'npm' ? 'codefori' : getCliInvocationCommand(cliPath);
+  const docCliCmd = getDocCliCommand(currentActiveMethod);
+  return {
+    docCliCmd,
+    extra: {
+      cliMode: configuredCliMode,
+      activeMethod: currentActiveMethod,
+      cliBinary: cliPath,
+      cliCommand: cliCmd,
+      preferredClient: 'codefori',
+      agentInstructions: `Always interact with Code for IBM i using the CLI command: ${cliCmd} <subcommand>. Direct raw curl/HTTP access is disabled by security guardrails.`,
+      fallbackScript: cliPath
+    }
+  };
 }
 
 async function stopBridgeServer(): Promise<void> {
@@ -870,6 +905,7 @@ async function stopBridgeServer(): Promise<void> {
   }
   removeBridgeStateFile();
   sidebarProvider?.refresh();
+  SettingsWebviewPanel.currentPanel?.refresh();
   outputChannel?.appendLine('[Bridge Server] Stopped.');
 }
 

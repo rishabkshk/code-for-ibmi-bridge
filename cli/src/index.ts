@@ -6,9 +6,9 @@ import { Formatter } from './formatters';
 
 const program = new Command();
 
-let cliVersion = '0.2.7';
+let cliVersion = '0.2.8';
 try {
-  cliVersion = require('../package.json').version || '0.2.7';
+  cliVersion = require('../package.json').version || '0.2.8';
 } catch {
   // fallback
 }

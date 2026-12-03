@@ -3,7 +3,7 @@ import { BridgeServer } from '../server/httpServer';
 import { SecurityConfig } from '../security/guardrail';
 
 export class BridgeSidebarProvider implements vscode.TreeDataProvider<BridgeTreeItem> {
-  private _onDidChangeTreeData: vscode.EventEmitter<BridgeTreeItem | undefined | null | void> = new vscode.EventEmitter<BridgeTreeItem | undefined | null | void>();
+  private _onDidChangeTreeData = new vscode.EventEmitter<BridgeTreeItem | undefined | null | void>();
   readonly onDidChangeTreeData: vscode.Event<BridgeTreeItem | undefined | null | void> = this._onDidChangeTreeData.event;
 
   constructor(
@@ -24,133 +24,154 @@ export class BridgeSidebarProvider implements vscode.TreeDataProvider<BridgeTree
 
   public async getChildren(element?: BridgeTreeItem): Promise<BridgeTreeItem[]> {
     if (!element) {
-      // Top-level groups
-      return [
-        new BridgeTreeItem('Bridge Server', vscode.TreeItemCollapsibleState.Expanded, 'server-group', new vscode.ThemeIcon('radio-tower')),
-        new BridgeTreeItem('CLI & Runner', vscode.TreeItemCollapsibleState.Expanded, 'cli-group', new vscode.ThemeIcon('terminal')),
-        new BridgeTreeItem('Security Policies', vscode.TreeItemCollapsibleState.Expanded, 'security-group', new vscode.ThemeIcon('shield')),
-        new BridgeTreeItem('Actions', vscode.TreeItemCollapsibleState.Expanded, 'actions-group', new vscode.ThemeIcon('tools'))
-      ];
-    }
-
-    if (element.contextValue === 'server-group') {
-      const isRunning = this.bridgeServer?.isRunning() ?? false;
-      const port = this.bridgeServer?.getPort() ?? 0;
-      const host = this.bridgeServer?.getHost() ?? '127.0.0.1';
-
-      return [
-        new BridgeTreeItem(
-          `Status: ${isRunning ? 'Running' : 'Stopped'}`,
-          vscode.TreeItemCollapsibleState.None,
-          'status',
-          new vscode.ThemeIcon(isRunning ? 'pass' : 'error', isRunning ? new vscode.ThemeColor('testing.iconPassed') : new vscode.ThemeColor('testing.iconFailed')),
-          isRunning ? `http://${host}:${port}` : undefined
-        ),
-        new BridgeTreeItem(
-          `Port: ${port || 'Auto'}`,
-          vscode.TreeItemCollapsibleState.None,
-          'port',
-          new vscode.ThemeIcon('server')
-        )
-      ];
-    }
-
-    if (element.contextValue === 'cli-group') {
-      const isNpm = await this.checkNpmInstalled();
-      const isCli = this.checkCodeforiGlobalInstalled ? await this.checkCodeforiGlobalInstalled() : false;
-      const { mode, activeMethod } = this.getEffectiveCliMode(isNpm, isCli);
-      return [
-        new BridgeTreeItem(
-          `Mode: ${mode}`,
-          vscode.TreeItemCollapsibleState.None,
-          'climode',
-          new vscode.ThemeIcon('gear'),
-          `Active interaction method: ${activeMethod}`
-        ),
-        new BridgeTreeItem(
-          `Active Client: ${activeMethod === 'npm' ? 'NPM' : 'GIT BASH / POSIX'}`,
-          vscode.TreeItemCollapsibleState.None,
-          'activemethod',
-          new vscode.ThemeIcon(activeMethod === 'npm' ? 'package' : 'terminal-bash'),
-          activeMethod === 'npm' ? 'Using Node.js npm package (@rishabkshk/codefori-cli)' : 'Using zero-dependency Git Bash / POSIX curl script'
-        )
-      ];
+      return this.getRootItems();
     }
 
     if (element.contextValue === 'security-group') {
-      const sec = this.getSecurityConfig();
-      return [
-        new BridgeTreeItem(`Destructive Policy: ${sec.policy}`, vscode.TreeItemCollapsibleState.None, 'sec-destructive', new vscode.ThemeIcon('shield')),
-        new BridgeTreeItem(`QSH Policy: ${sec.qshPolicy}`, vscode.TreeItemCollapsibleState.None, 'sec-qsh', new vscode.ThemeIcon('terminal-bash')),
-        new BridgeTreeItem(`PASE Policy: ${sec.pasePolicy}`, vscode.TreeItemCollapsibleState.None, 'sec-pase', new vscode.ThemeIcon('terminal-powershell')),
-        new BridgeTreeItem(`CL Policy: ${sec.clPolicy}`, vscode.TreeItemCollapsibleState.None, 'sec-cl', new vscode.ThemeIcon('terminal')),
-        new BridgeTreeItem(`Deploy Policy: ${sec.deployPolicy}`, vscode.TreeItemCollapsibleState.None, 'sec-deploy', new vscode.ThemeIcon('cloud-upload')),
-        new BridgeTreeItem(`SQL Policy: ${sec.sqlPolicy}`, vscode.TreeItemCollapsibleState.None, 'sec-sql', new vscode.ThemeIcon('database'))
-      ];
-    }
-
-    if (element.contextValue === 'actions-group') {
-      return [
-        new BridgeTreeItem(
-          'Open Bridge Settings UI',
-          vscode.TreeItemCollapsibleState.None,
-          'action-settings',
-          new vscode.ThemeIcon('gear'),
-          'Open dedicated settings page',
-          { command: 'codeForIBMiBridge.openSettings', title: 'Open Settings' }
-        ),
-        new BridgeTreeItem(
-          'Open Bridge Output Log',
-          vscode.TreeItemCollapsibleState.None,
-          'action-show-output',
-          new vscode.ThemeIcon('output'),
-          'Show Bridge server command and result logs',
-          { command: 'codeForIBMiBridge.showOutput', title: 'Open Bridge Output Log' }
-        ),
-        new BridgeTreeItem(
-          'Generate AI Agent Instructions',
-          vscode.TreeItemCollapsibleState.None,
-          'action-generate-agent-doc',
-          new vscode.ThemeIcon('book'),
-          'Generate or update AGENTS.md in workspace',
-          { command: 'codeForIBMiBridge.generateAgentDoc', title: 'Generate AI Agent Instructions (AGENTS.md)' }
-        ),
-        new BridgeTreeItem(
-          'Copy CLI Command',
-          vscode.TreeItemCollapsibleState.None,
-          'action-copy-curl',
-          new vscode.ThemeIcon('copy'),
-          'Copy CLI invocation command to clipboard',
-          { command: 'codeForIBMiBridge.copyCurlCommand', title: 'Copy CLI Command' }
-        ),
-        new BridgeTreeItem(
-          'Install CLI via npm',
-          vscode.TreeItemCollapsibleState.None,
-          'action-install-npm',
-          new vscode.ThemeIcon('package'),
-          'Run npm install -g @rishabkshk/codefori-cli',
-          { command: 'codeForIBMiBridge.installNpmCli', title: 'Install CLI via npm' }
-        ),
-        new BridgeTreeItem(
-          'Reset Authentication Token',
-          vscode.TreeItemCollapsibleState.None,
-          'action-reset-token',
-          new vscode.ThemeIcon('key'),
-          'Generate new secure authentication token',
-          { command: 'codeForIBMiBridge.resetToken', title: 'Reset Token' }
-        ),
-        new BridgeTreeItem(
-          'Show Bridge Status',
-          vscode.TreeItemCollapsibleState.None,
-          'action-show-status',
-          new vscode.ThemeIcon('info'),
-          'Show status dialog',
-          { command: 'codeForIBMiBridge.showStatus', title: 'Show Status' }
-        )
-      ];
+      return this.getSecurityPolicyItems();
     }
 
     return [];
+  }
+
+  private async getRootItems(): Promise<BridgeTreeItem[]> {
+    const isRunning = this.bridgeServer?.isRunning() ?? false;
+    const port = this.bridgeServer?.getPort() ?? 0;
+    const host = this.bridgeServer?.getHost() ?? '127.0.0.1';
+    const configuredPort = vscode.workspace.getConfiguration('code-for-ibmi-bridge').get<number>('port', 0);
+
+    const isNpm = await this.checkNpmInstalled();
+    const isCli = isNpm && this.checkCodeforiGlobalInstalled
+      ? await this.checkCodeforiGlobalInstalled()
+      : false;
+    const { mode, activeMethod } = this.getEffectiveCliMode(isNpm, isCli);
+
+    const sec = this.getSecurityConfig();
+    const sqlPolicy = sec.sqlPolicy ?? 'select-only';
+    const destructivePolicy = sec.policy ?? 'prompt';
+    const secSummary = `SQL: ${sqlPolicy} · Destructive: ${destructivePolicy}`;
+
+    const serverTooltip = new vscode.MarkdownString(
+      isRunning
+        ? `**Bridge Server Running**\n\nEndpoint: \`http://${host}:${port}\`\n\nConfigured Port: \`${configuredPort || 'Auto (ephemeral)'}\`\n\nClick to view status & quick actions.`
+        : `**Bridge Server Stopped**\n\nConfigured Port: \`${configuredPort || 'Auto (ephemeral)'}\`\n\nUse the inline Play button or click to start.`
+    );
+
+    const cliTooltip = new vscode.MarkdownString(
+      `**CLI Client**\n\nActive Method: \`${activeMethod === 'npm' ? 'npm (@rishabkshk/codefori-cli)' : 'Git Bash / POSIX (codefori.sh)'}\`\n\nConfigured Mode: \`${mode}\`\n\nNode.js / npm detected: \`${isNpm ? 'Yes' : 'No'}\`\n\nClick to copy CLI status command.`
+    );
+
+    const secTooltip = new vscode.MarkdownString(
+      [
+        '**Security Guardrails**',
+        `- Destructive: \`${sec.policy}\``,
+        `- SQL: \`${sec.sqlPolicy}\``,
+        `- CL: \`${sec.clPolicy}\``,
+        `- Deploy: \`${sec.deployPolicy}\``,
+        `- QSH: \`${sec.qshPolicy}\``,
+        `- PASE: \`${sec.pasePolicy}\``,
+        `- Official CLI Required: \`${sec.requireCliClient ? 'Yes' : 'No'}\``
+      ].join('\n')
+    );
+
+    const items: BridgeTreeItem[] = [
+      new BridgeTreeItem(
+        'Server',
+        vscode.TreeItemCollapsibleState.None,
+        isRunning ? 'server-running' : 'server-stopped',
+        new vscode.ThemeIcon(
+          isRunning ? 'pass-filled' : 'circle-slash',
+          isRunning
+            ? new vscode.ThemeColor('testing.iconPassed')
+            : new vscode.ThemeColor('testing.iconFailed')
+        ),
+        isRunning ? `Running · ${host}:${port}` : 'Stopped',
+        { command: 'codeForIBMiBridge.showStatus', title: 'Show Bridge Status' },
+        serverTooltip
+      ),
+      new BridgeTreeItem(
+        'CLI Client',
+        vscode.TreeItemCollapsibleState.None,
+        'cli-status',
+        new vscode.ThemeIcon(activeMethod === 'npm' ? 'package' : 'terminal-bash'),
+        `${activeMethod === 'npm' ? 'npm' : 'codefori.sh'} (${mode})`,
+        { command: 'codeForIBMiBridge.copyCurlCommand', title: 'Copy CLI Command' },
+        cliTooltip
+      ),
+      new BridgeTreeItem(
+        'Security Policies',
+        vscode.TreeItemCollapsibleState.Collapsed,
+        'security-group',
+        new vscode.ThemeIcon('shield'),
+        secSummary,
+        undefined,
+        secTooltip
+      ),
+      new BridgeTreeItem(
+        'Agent Instructions',
+        vscode.TreeItemCollapsibleState.None,
+        'agent-doc',
+        new vscode.ThemeIcon('book'),
+        'AGENTS.md',
+        { command: 'codeForIBMiBridge.generateAgentDoc', title: 'Generate / Update AGENTS.md' },
+        'Generate or update AI coding agent instructions (AGENTS.md) in workspace'
+      )
+    ];
+
+    if (isNpm && !isCli) {
+      items.push(
+        new BridgeTreeItem(
+          'Install CLI via npm',
+          vscode.TreeItemCollapsibleState.None,
+          'install-npm',
+          new vscode.ThemeIcon('cloud-download'),
+          '@rishabkshk/codefori-cli',
+          { command: 'codeForIBMiBridge.installNpmCli', title: 'Install CLI via npm' },
+          'Install @rishabkshk/codefori-cli globally'
+        )
+      );
+    }
+
+    items.push(
+      new BridgeTreeItem(
+        'Bridge Settings',
+        vscode.TreeItemCollapsibleState.None,
+        'open-settings',
+        new vscode.ThemeIcon('sliders'),
+        'Configure',
+        { command: 'codeForIBMiBridge.openSettings', title: 'Open Bridge Settings' },
+        'Open Code for IBM i Bridge settings page'
+      )
+    );
+
+    return items;
+  }
+
+  private getSecurityPolicyItems(): BridgeTreeItem[] {
+    const sec = this.getSecurityConfig();
+
+    const entries: Array<{ id: string; label: string; value: string; icon: string; desc: string }> = [
+      { id: 'policy', label: 'Destructive', value: sec.policy ?? 'prompt', icon: 'warning', desc: 'Destructive CL & SQL patterns' },
+      { id: 'sqlPolicy', label: 'SQL', value: sec.sqlPolicy ?? 'select-only', icon: 'database', desc: 'SQL statement execution (/run-sql)' },
+      { id: 'clPolicy', label: 'CL Commands', value: sec.clPolicy ?? 'prompt', icon: 'terminal', desc: 'Direct CL commands (/run-cl)' },
+      { id: 'deployPolicy', label: 'Deploy', value: sec.deployPolicy ?? 'prompt', icon: 'cloud-upload', desc: 'Workspace IFS deployments' },
+      { id: 'qshPolicy', label: 'QSH Shell', value: sec.qshPolicy ?? 'block', icon: 'terminal-bash', desc: 'QSH shell commands & actions' },
+      { id: 'pasePolicy', label: 'PASE Shell', value: sec.pasePolicy ?? 'block', icon: 'terminal-powershell', desc: 'PASE shell commands & actions' }
+    ];
+
+    return entries.map((entry) => new BridgeTreeItem(
+      entry.label,
+      vscode.TreeItemCollapsibleState.None,
+      `sec-${entry.id}`,
+      new vscode.ThemeIcon(entry.icon),
+      entry.value,
+      {
+        command: 'codeForIBMiBridge.configureSecurity',
+        title: `Configure ${entry.label} Policy`,
+        arguments: [entry.id]
+      },
+      `${entry.desc} (Current: ${entry.value}). Click to change.`
+    ));
   }
 }
 
@@ -161,12 +182,16 @@ export class BridgeTreeItem extends vscode.TreeItem {
     public readonly contextValue: string,
     public readonly iconPath?: vscode.ThemeIcon,
     public readonly description?: string,
-    public readonly command?: vscode.Command
+    public readonly command?: vscode.Command,
+    tooltip?: string | vscode.MarkdownString
   ) {
     super(label, collapsibleState);
     this.contextValue = contextValue;
     this.iconPath = iconPath;
     this.description = description;
     this.command = command;
+    if (tooltip) {
+      this.tooltip = tooltip;
+    }
   }
 }
